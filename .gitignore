@@ -1,0 +1,25 @@
+# Real user data, backups, archives, and build outputs
+Data/
+backups/
+work/
+artifacts/
+PhoneNotify.exe
+self-test-result.txt
+验证结果.txt
+AGENTS.md
+
+# Third-party binaries fetched from Genymobile/scrcpy GitHub Releases via scripts/fetch-deps.ps1
+src/adb.exe
+src/AdbWinApi.dll
+src/AdbWinUsbApi.dll
+src/scrcpy.zip
+ADB-NOTICE.txt
+
+# .NET / IDE artifacts
+**/bin/
+**/obj/
+*.user
+*.suo
+.vs/
+.vscode/
+*.tmp

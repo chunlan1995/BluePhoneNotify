@@ -1,0 +1,5 @@
+scrcpy 5.0.1 official Windows x64 distribution
+Source and releases: https://github.com/Genymobile/scrcpy
+Download URL used by scripts/fetch-deps.ps1: https://github.com/Genymobile/scrcpy/releases/download/v5.0.1/scrcpy-win64-v5.0.1.zip
+Original LICENSE.txt is retained in SCRCPY-LICENSE.txt and inside the extracted runtime directory.
+Source for scrcpy and bundled components: https://github.com/Genymobile/scrcpy/blob/v5.0.1/doc/windows.md

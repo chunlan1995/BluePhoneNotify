@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Fetch scrcpy and ADB dependencies
+        shell: pwsh
+        run: ./scripts/fetch-deps.ps1
+
+      - name: Build PhoneNotify
+        run: dotnet build src/PhoneNotify.csproj -c Release
+
+      - name: Build Tests
+        run: dotnet build tests/PhoneNotify.Tests/PhoneNotify.Tests.csproj -c Release -o artifacts/tests
+
+      - name: Run headless-safe test suites
+        shell: pwsh
+        run: |
+          $prefixes = @(
+            'Parsers/',
+            'Runtime/',
+            'Domain/',
+            'Storage/',
+            'Sync/',
+            'ControlHub/',
+            'Screen/',
+            'Input/',
+            'Workbench/'
+          )
+          foreach ($prefix in $prefixes) {
+            Write-Host "::group::Running $prefix"
+            & ./artifacts/tests/PhoneNotify.Tests.exe --filter $prefix
+            if ($LASTEXITCODE -ne 0) { throw "Test suite '$prefix' failed" }
+            Write-Host "::endgroup::"
+          }

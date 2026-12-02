@@ -1,0 +1,232 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using PhoneNotify.Domain.Parsers;
+using PhoneNotify.Infrastructure.Native;
+
+namespace PhoneNotify.Infrastructure.Scrcpy;
+
+internal interface IVideoProcess : IDisposable
+{
+    IntPtr WindowHandle { get; }
+    bool HasExited { get; }
+    event Action<int>? OrientationDetected;
+    event Action? Exited;
+
+    int TakePendingOrientation();
+    void SetTitle(string title);
+    string GetRecentLog();
+}
+
+internal interface IVideoProcessFactory
+{
+    Task<IVideoProcess> StartAsync(string serial, Size initialScreen, CancellationToken ct = default);
+}
+
+internal sealed class ScrcpyVideoProcessFactory : IVideoProcessFactory
+{
+    private readonly Runtime.BundledToolsExtractor _tools;
+    private readonly Adb.IAdbClient _adb;
+
+    public ScrcpyVideoProcessFactory(Runtime.BundledToolsExtractor tools, Adb.IAdbClient adb)
+    {
+        _tools = tools;
+        _adb = adb;
+    }
+
+    public async Task<IVideoProcess> StartAsync(string serial, Size initialScreen, CancellationToken ct = default)
+    {
+        string scrcpyExe = _tools.EnsureScrcpy();
+        return await ScrcpyVideoProcess.StartAsync(scrcpyExe, _adb.ExecutablePath, serial, initialScreen, ct).ConfigureAwait(false);
+    }
+}
+
+internal sealed class ScrcpyVideoProcess : IVideoProcess
+{
+    private readonly Process _process;
+    private readonly Task<string> _outputTask;
+    private int _pendingOrientation = -1;
+    private int _disposed;
+
+    public IntPtr WindowHandle { get; private set; }
+    public bool HasExited
+    {
+        get
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return true;
+            }
+
+            try
+            {
+                return _process.HasExited;
+            }
+            catch (InvalidOperationException)
+            {
+                return true;
+            }
+        }
+    }
+
+    public event Action<int>? OrientationDetected;
+    public event Action? Exited;
+
+    private ScrcpyVideoProcess(Process process)
+    {
+        _process = process;
+        _process.EnableRaisingEvents = true;
+        _process.Exited += (_, _) => Exited?.Invoke();
+        _outputTask = ReadAllOutputAsync(process);
+    }
+
+    public static string[] BuildArguments(string serial, Size screen = default) =>
+    [
+        "--serial=" + serial,
+        "--no-audio",
+        "--no-control",
+        "--no-power-on",
+        "--window-borderless",
+        "--window-x=-32000",
+        "--window-y=-32000",
+        "--window-title=PhoneNotify - 按键映射",
+        ..(screen.Width > 0 && screen.Height > 0
+            ? new[] { "--window-width=" + screen.Width, "--window-height=" + screen.Height }
+            : Array.Empty<string>())
+    ];
+
+    public static async Task<ScrcpyVideoProcess> StartAsync(
+        string scrcpyExecutable,
+        string adbExecutable,
+        string serial,
+        Size initialScreen,
+        CancellationToken ct = default)
+    {
+        var info = new ProcessStartInfo(scrcpyExecutable)
+        {
+            WorkingDirectory = Path.GetDirectoryName(scrcpyExecutable)!,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        info.Environment["ADB"] = adbExecutable;
+        foreach (string arg in BuildArguments(serial, initialScreen))
+        {
+            info.ArgumentList.Add(arg);
+        }
+
+        var process = Process.Start(info) ?? throw new IOException("无法启动实时投屏进程。");
+        var host = new ScrcpyVideoProcess(process);
+        try
+        {
+            await host.WaitForWindowAndPrepareAsync(ct).ConfigureAwait(false);
+            return host;
+        }
+        catch
+        {
+            host.Dispose();
+            throw;
+        }
+    }
+
+    public static void PrepareOffscreenVideoWindow(IntPtr handle)
+    {
+        // Keep SDL's window independent: cross-process parenting couples its input queue to the host's modal resize loop.
+        int exStyle = NativeMethods.GetWindowLong(handle, NativeMethods.GwlExStyle);
+        exStyle = (exStyle & ~NativeMethods.WsExAppWindow) | NativeMethods.WsExToolWindow | NativeMethods.WsExNoActivate;
+        NativeMethods.SetWindowLong(handle, NativeMethods.GwlExStyle, exStyle);
+
+        uint flags = NativeMethods.SwpNoSize | NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate |
+                     NativeMethods.SwpFrameChanged | NativeMethods.SwpShowWindow | NativeMethods.SwpAsyncWindowPos;
+        if (!NativeMethods.SetWindowPos(handle, IntPtr.Zero, -32000, -32000, 0, 0, flags))
+        {
+            throw new IOException("无法准备实时视频窗口：" + Marshal.GetLastWin32Error());
+        }
+    }
+
+    public int TakePendingOrientation() => Interlocked.Exchange(ref _pendingOrientation, -1);
+
+    public void SetTitle(string title)
+    {
+        if (WindowHandle != IntPtr.Zero && !HasExited)
+        {
+            NativeMethods.SetWindowText(WindowHandle, title);
+        }
+    }
+
+    public string GetRecentLog() =>
+        _outputTask.IsCompletedSuccessfully ? _outputTask.Result : "视频或触控连接已断开";
+
+    private async Task WaitForWindowAndPrepareAsync(CancellationToken ct)
+    {
+        var until = DateTime.UtcNow.AddSeconds(8);
+        while (!HasExited && _process.MainWindowHandle == IntPtr.Zero && DateTime.UtcNow < until)
+        {
+            ct.ThrowIfCancellationRequested();
+            await Task.Delay(100, ct).ConfigureAwait(false);
+            _process.Refresh();
+        }
+
+        if (HasExited || _process.MainWindowHandle == IntPtr.Zero)
+        {
+            throw new IOException("实时投屏窗口启动失败。");
+        }
+
+        WindowHandle = _process.MainWindowHandle;
+        PrepareOffscreenVideoWindow(WindowHandle);
+    }
+
+    private async Task<string> ReadAllOutputAsync(Process process)
+    {
+        async Task<string> ReadStreamAsync(StreamReader reader)
+        {
+            var log = new StringBuilder();
+            while (await reader.ReadLineAsync().ConfigureAwait(false) is string line)
+            {
+                int orientation = StreamLogParser.ParseOrientation(line);
+                if (orientation >= 0)
+                {
+                    Interlocked.Exchange(ref _pendingOrientation, orientation);
+                    OrientationDetected?.Invoke(orientation);
+                }
+
+                log.AppendLine(line);
+                if (log.Length > 8192)
+                {
+                    log.Remove(0, log.Length - 8192);
+                }
+            }
+
+            return log.ToString();
+        }
+
+        var stdout = ReadStreamAsync(process.StandardOutput);
+        var stderr = ReadStreamAsync(process.StandardError);
+        await Task.WhenAll(stdout, stderr).ConfigureAwait(false);
+        return stdout.Result + "\n" + stderr.Result;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!_process.HasExited)
+            {
+                _process.Kill(entireProcessTree: true);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+        }
+        finally
+        {
+            _process.Dispose();
+        }
+    }
+}

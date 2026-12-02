@@ -1,0 +1,150 @@
+﻿using PhoneNotify.Application;
+using PhoneNotify.Infrastructure.Adb;
+using PhoneNotify.Infrastructure.Runtime;
+using PhoneNotify.Infrastructure.Scrcpy;
+using PhoneNotify.Infrastructure.Storage;
+using PhoneNotify.UI;
+using PhoneNotify.UI.Workbench;
+
+namespace PhoneNotify;
+
+internal static class Program
+{
+    private const string SingleInstanceMutexName = "Local\\PhoneNotify_USB_1";
+    private const string ShowWindowEventName = "Local\\PhoneNotify_USB_1_Show";
+
+    [STAThread]
+    private static void Main(string[] args)
+    {
+        bool uiTest = args.Contains("--ui-test", StringComparer.OrdinalIgnoreCase);
+
+        if (uiTest)
+        {
+            ApplicationConfiguration.Initialize();
+            using var previewApp = BuildApplication(new AppPaths(), previewMode: true);
+            System.Windows.Forms.Application.Run(previewApp.MainForm);
+            return;
+        }
+
+        using var mutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool isFirstInstance);
+        if (!isFirstInstance)
+        {
+            TrySignalExistingInstance();
+            return;
+        }
+
+        using var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowWindowEventName);
+        ApplicationConfiguration.Initialize();
+
+        try
+        {
+            var paths = new AppPaths();
+            paths.MigrateLegacyDataIfPresent();
+
+            var extractor = new BundledToolsExtractor(paths);
+            extractor.EnsureAdb();
+
+            using var app = BuildApplication(paths, previewMode: false, extractor: extractor, showWindowEvent: showEvent);
+            System.Windows.Forms.Application.Run(app.MainForm);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "手机消息同步启动失败");
+        }
+    }
+
+    internal static AppHost BuildApplication(
+        AppPaths paths,
+        bool previewMode,
+        IAdbClient? adbOverride = null,
+        IControlChannelFactory? channelFactoryOverride = null,
+        IVideoProcessFactory? videoFactoryOverride = null,
+        BundledToolsExtractor? extractor = null,
+        EventWaitHandle? showWindowEvent = null)
+    {
+        extractor ??= new BundledToolsExtractor(paths);
+        IAdbClient adb = adbOverride ?? new AdbClient(paths.AdbExecutablePath);
+        IControlChannelFactory channelFactory = channelFactoryOverride ?? new ScrcpyControlChannelFactory(adb, extractor);
+        IVideoProcessFactory videoFactory = videoFactoryOverride ?? new ScrcpyVideoProcessFactory(extractor, adb);
+
+        var channelHub = new ControlChannelHub(channelFactory);
+        var messageStore = new JsonlMessageStore(paths.MessagesHistoryPath);
+        var smsExporter = new SmsTextExporter(paths);
+        var screenJournal = new ScreenJournalStore(paths.ScreenJournalPath);
+        var profileStore = new GameProfileStore(paths.DataDirectory);
+
+        var screenService = new PhysicalScreenService(adb, channelHub, screenJournal);
+        var messageSync = new MessageSyncService(adb, messageStore, smsExporter);
+        var monitor = new DeviceMonitorService(adb, screenService, messageSync);
+        var deviceTools = new DeviceToolsService(adb, paths);
+
+        WorkbenchView CreateWorkbench()
+        {
+            var controller = new WorkbenchController(adb, videoFactory, channelHub, profileStore, paths, previewMode);
+            return new WorkbenchView(controller);
+        }
+
+        var mainForm = new MainForm(
+            paths,
+            monitor,
+            deviceTools,
+            CreateWorkbench,
+            showWindowEvent,
+            previewMode);
+
+        return new AppHost(mainForm, monitor, screenService, messageSync, deviceTools, channelHub, messageStore, profileStore);
+    }
+
+    private static void TrySignalExistingInstance()
+    {
+        try
+        {
+            using var existingEvent = EventWaitHandle.OpenExisting(ShowWindowEventName);
+            existingEvent.Set();
+        }
+        catch (WaitHandleCannotBeOpenedException)
+        {
+            MessageBox.Show("程序已运行，请查看右下角托盘。");
+        }
+    }
+}
+
+internal sealed class AppHost : IDisposable
+{
+    public MainForm MainForm { get; }
+    public DeviceMonitorService Monitor { get; }
+    public PhysicalScreenService ScreenService { get; }
+    public MessageSyncService MessageSync { get; }
+    public DeviceToolsService DeviceTools { get; }
+    public ControlChannelHub ChannelHub { get; }
+    public JsonlMessageStore MessageStore { get; }
+    public GameProfileStore ProfileStore { get; }
+
+    public AppHost(
+        MainForm mainForm,
+        DeviceMonitorService monitor,
+        PhysicalScreenService screenService,
+        MessageSyncService messageSync,
+        DeviceToolsService deviceTools,
+        ControlChannelHub channelHub,
+        JsonlMessageStore messageStore,
+        GameProfileStore profileStore)
+    {
+        MainForm = mainForm;
+        Monitor = monitor;
+        ScreenService = screenService;
+        MessageSync = messageSync;
+        DeviceTools = deviceTools;
+        ChannelHub = channelHub;
+        MessageStore = messageStore;
+        ProfileStore = profileStore;
+    }
+
+    public void Dispose()
+    {
+        MainForm.Dispose();
+        Monitor.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        ChannelHub.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        MessageStore.Dispose();
+    }
+}
