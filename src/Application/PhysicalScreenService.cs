@@ -163,10 +163,10 @@ internal sealed class PhysicalScreenService : IAsyncDisposable
         }
     }
 
-    public async Task<List<string>> RestoreAllAsync()
+    public async Task<List<string>> RestoreAllAsync(CancellationToken ct = default)
     {
         _stopping = true;
-        await _gate.WaitAsync().ConfigureAwait(false);
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             EnsureLoaded();
@@ -176,7 +176,7 @@ internal sealed class PhysicalScreenService : IAsyncDisposable
             {
                 try
                 {
-                    await RestoreCoreAsync(serial, CancellationToken.None).ConfigureAwait(false);
+                    await RestoreCoreAsync(serial, ct).ConfigureAwait(false);
                 }
                 catch (Exception e)
                 {

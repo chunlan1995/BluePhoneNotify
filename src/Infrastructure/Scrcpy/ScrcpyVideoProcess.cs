@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using PhoneNotify.Domain;
 using PhoneNotify.Domain.Parsers;
 using PhoneNotify.Infrastructure.Native;
 
@@ -20,7 +21,11 @@ internal interface IVideoProcess : IDisposable
 
 internal interface IVideoProcessFactory
 {
-    Task<IVideoProcess> StartAsync(string serial, Size initialScreen, CancellationToken ct = default);
+    Task<IVideoProcess> StartAsync(
+        string serial,
+        Size initialScreen,
+        EmulatorStreamOptions? options = null,
+        CancellationToken ct = default);
 }
 
 internal sealed class ScrcpyVideoProcessFactory : IVideoProcessFactory
@@ -34,10 +39,15 @@ internal sealed class ScrcpyVideoProcessFactory : IVideoProcessFactory
         _adb = adb;
     }
 
-    public async Task<IVideoProcess> StartAsync(string serial, Size initialScreen, CancellationToken ct = default)
+    public async Task<IVideoProcess> StartAsync(
+        string serial,
+        Size initialScreen,
+        EmulatorStreamOptions? options = null,
+        CancellationToken ct = default)
     {
         string scrcpyExe = _tools.EnsureScrcpy();
-        return await ScrcpyVideoProcess.StartAsync(scrcpyExe, _adb.ExecutablePath, serial, initialScreen, ct).ConfigureAwait(false);
+        return await ScrcpyVideoProcess.StartAsync(scrcpyExe, _adb.ExecutablePath, serial, initialScreen, options, ct)
+            .ConfigureAwait(false);
     }
 }
 
@@ -47,6 +57,7 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
     private readonly Task<string> _outputTask;
     private int _pendingOrientation = -1;
     private int _disposed;
+    private int _timerAcquired;
 
     public IntPtr WindowHandle { get; private set; }
     public bool HasExited
@@ -78,28 +89,124 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
         _process.EnableRaisingEvents = true;
         _process.Exited += (_, _) => Exited?.Invoke();
         _outputTask = ReadAllOutputAsync(process);
+
+        NativeMethods.AcquireHighResolutionTimer();
+        _timerAcquired = 1;
+
+        try
+        {
+            _process.PriorityClass = ProcessPriorityClass.AboveNormal;
+            NativeMethods.DisableProcessPowerThrottling(_process.Handle);
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            using var current = Process.GetCurrentProcess();
+            NativeMethods.DisableProcessPowerThrottling(current.Handle);
+        }
+        catch
+        {
+        }
     }
 
-    public static string[] BuildArguments(string serial, Size screen = default) =>
-    [
-        "--serial=" + serial,
-        "--no-audio",
-        "--no-control",
-        "--no-power-on",
-        "--window-borderless",
-        "--window-x=-32000",
-        "--window-y=-32000",
-        "--window-title=PhoneNotify - 按键映射",
-        ..(screen.Width > 0 && screen.Height > 0
-            ? new[] { "--window-width=" + screen.Width, "--window-height=" + screen.Height }
-            : Array.Empty<string>())
-    ];
+    public static Size ComputeStreamWindowSize(Size screen, int maxVideoSize)
+    {
+        if (screen.Width <= 0 || screen.Height <= 0)
+        {
+            return Size.Empty;
+        }
+
+        if (maxVideoSize <= 0)
+        {
+            return screen;
+        }
+
+        int longEdge = Math.Max(screen.Width, screen.Height);
+        if (longEdge <= maxVideoSize)
+        {
+            return screen;
+        }
+
+        double scale = (double)maxVideoSize / longEdge;
+        int w = Math.Max(2, ((int)Math.Round(screen.Width * scale)) & ~1);
+        int h = Math.Max(2, ((int)Math.Round(screen.Height * scale)) & ~1);
+        return new Size(w, h);
+    }
+
+    public static string[] BuildArguments(string serial, Size screen = default, EmulatorStreamOptions? options = null)
+    {
+        var opts = options ?? EmulatorStreamOptions.Default;
+        var args = new List<string>(24)
+        {
+            "--serial=" + serial,
+            "--no-control",
+            "--no-power-on",
+            "--no-mipmaps",
+            "--video-buffer=0",
+            "--window-borderless",
+            "--window-x=-32000",
+            "--window-y=-32000",
+            "--window-title=PhoneNotify - 手机模拟器"
+        };
+
+        if (opts.AudioEnabled)
+        {
+            string audioCodec = string.Equals(opts.AudioCodec, "opus", StringComparison.OrdinalIgnoreCase) ? "opus" : "raw";
+            int audioBuf = Math.Clamp(opts.AudioBufferMs <= 0 ? 15 : opts.AudioBufferMs, 10, 120);
+            args.Add("--audio-codec=" + audioCodec);
+            args.Add("--audio-buffer=" + audioBuf);
+            args.Add("--audio-output-buffer=5");
+        }
+        else
+        {
+            args.Add("--no-audio");
+        }
+
+        if (opts.MaxVideoSize > 0)
+        {
+            args.Add("--max-size=" + opts.MaxVideoSize);
+        }
+
+        if (opts.MaxFps > 0)
+        {
+            args.Add("--max-fps=" + Math.Clamp(opts.MaxFps, 30, 240));
+        }
+
+        if (opts.VideoBitrateMbps > 0)
+        {
+            args.Add("--video-bit-rate=" + Math.Clamp(opts.VideoBitrateMbps, 2, 64) + "M");
+        }
+
+        string codec = string.IsNullOrWhiteSpace(opts.VideoCodec) ? "h264" : opts.VideoCodec.Trim().ToLowerInvariant();
+        if (codec is "h264" or "h265")
+        {
+            args.Add("--video-codec=" + codec);
+        }
+
+        if (opts.LowLatencyEncoder)
+        {
+            args.Add("--video-codec-options=low-latency=1,priority=0");
+        }
+
+        var windowSize = ComputeStreamWindowSize(screen, opts.MaxVideoSize);
+        if (windowSize.Width > 0 && windowSize.Height > 0)
+        {
+            args.Add("--window-width=" + windowSize.Width);
+            args.Add("--window-height=" + windowSize.Height);
+        }
+
+        return args.ToArray();
+    }
 
     public static async Task<ScrcpyVideoProcess> StartAsync(
         string scrcpyExecutable,
         string adbExecutable,
         string serial,
         Size initialScreen,
+        EmulatorStreamOptions? options = null,
         CancellationToken ct = default)
     {
         var info = new ProcessStartInfo(scrcpyExecutable)
@@ -111,7 +218,10 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
             RedirectStandardError = true
         };
         info.Environment["ADB"] = adbExecutable;
-        foreach (string arg in BuildArguments(serial, initialScreen))
+        // Eliminate SDL offscreen SwapChain VSync stall (DWM already VSyncs the desktop thumbnail once)
+        info.Environment["SDL_RENDER_VSYNC"] = "0";
+
+        foreach (string arg in BuildArguments(serial, initialScreen, options))
         {
             info.ArgumentList.Add(arg);
         }
@@ -164,7 +274,7 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
         while (!HasExited && _process.MainWindowHandle == IntPtr.Zero && DateTime.UtcNow < until)
         {
             ct.ThrowIfCancellationRequested();
-            await Task.Delay(100, ct).ConfigureAwait(false);
+            await Task.Delay(50, ct).ConfigureAwait(false);
             _process.Refresh();
         }
 
@@ -212,6 +322,11 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
+        }
+
+        if (Interlocked.Exchange(ref _timerAcquired, 0) == 1)
+        {
+            NativeMethods.ReleaseHighResolutionTimer();
         }
 
         try

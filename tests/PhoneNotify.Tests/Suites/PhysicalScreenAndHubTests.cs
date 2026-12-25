@@ -22,20 +22,16 @@ internal static class PhysicalScreenAndHubTests
             Assert.True(ReferenceEquals(ch1, ch2), "Both roles must share the exact same control channel instance");
             Assert.Equal(1, factory.OpenCount, "Only one scrcpy-server control channel should open per device");
 
-            // Releasing workbench must keep channel alive for physical screen
             await hub.ReleaseAsync("dev1", ScrcpyChannelRole.Workbench);
             Assert.True(ch1.Connected, "PhysicalScreen lease must keep shared channel alive");
 
-            // Re-acquiring workbench still reuses the same channel
             var ch3 = await hub.AcquireAsync("dev1", ScrcpyChannelRole.Workbench, stayAwake: false);
             Assert.True(ReferenceEquals(ch1, ch3));
             Assert.Equal(1, factory.OpenCount);
 
-            // Releasing physical screen while workbench is active keeps channel alive
             await hub.ReleaseAsync("dev1", ScrcpyChannelRole.PhysicalScreen);
             Assert.True(ch1.Connected, "Workbench lease must keep shared channel alive");
 
-            // Releasing final lease disposes the channel cleanly
             await hub.ReleaseAsync("dev1", ScrcpyChannelRole.Workbench);
             Assert.False(ch1.Connected, "Channel must dispose once all leases are released");
         });
@@ -52,7 +48,7 @@ internal static class PhysicalScreenAndHubTests
             await app.Monitor.RunSingleIterationAsync(CancellationToken.None);
             await app.Monitor.RunSingleIterationAsync(CancellationToken.None);
 
-            Assert.Null(app.MainForm.Workbench, "Messages-only run must not instantiate workbench");
+            Assert.False(app.MainForm.Workbench.Controller.IsStreaming, "Headless background monitor iteration must not force video stream");
             Assert.Equal(1, state.SnapshotCalls().Count(c => c == "panel-off"), "Startup auto-off must happen once");
             Assert.Equal(1, ReadPendingCount(paths.ScreenJournalPath), "Ownership must be journaled");
 
@@ -78,7 +74,7 @@ internal static class PhysicalScreenAndHubTests
             Assert.False(state.SnapshotCalls().Any(c => c is "panel-off" or "panel-on"), "Pre-existing OFF must remain untouched");
         });
 
-        runner.Add("Screen/Workspace and Messages share physical screen state, commands & exit ownership", async () =>
+        runner.Add("Screen/Dedicated Emulator MainForm and pop-out Messages sub-window share physical screen state & exit ownership", async () =>
         {
             using var dir = new TempTestDirectory("screen-shared");
             var state = new FakeScenarioState();
@@ -90,12 +86,14 @@ internal static class PhysicalScreenAndHubTests
             app.MainForm.CreateControl();
             await app.Monitor.RunSingleIterationAsync(CancellationToken.None);
             TestRunner.PumpUntil(() => app.MainForm.ScreenStateText.Contains("已关闭"));
+            Assert.True(app.MainForm.Workbench.PhysicalScreenText.Contains("已关闭"), "Emulator dock/status must reflect shared physical screen state");
 
-            app.MainForm.SwitchPage(1);
-            Assert.NotNull(app.MainForm.Workbench, "Workbench should initialize on page switch");
+            var msgWin = app.MainForm.OpenMessagesWindow(showWindow: false);
+            Assert.NotNull(msgWin, "Messages sub-window must be available on demand");
 
-            await app.MainForm.Workbench!.Controller.SetPhysicalScreenAsync(true);
+            await app.MainForm.Workbench.Controller.SetPhysicalScreenAsync(true);
             TestRunner.PumpUntil(() => app.MainForm.Workbench.PhysicalScreenText.Contains("亮屏"));
+            Assert.True(app.MainForm.ScreenStateText.Contains("亮屏"), "Messages sub-window banner must stay synchronized");
             Assert.True(state.IsPanelOn() && ReadPendingCount(paths.ScreenJournalPath) == 0, "Wake must clear journal");
 
             await app.MainForm.Workbench.Controller.SetPhysicalScreenAsync(false);
@@ -116,9 +114,8 @@ internal static class PhysicalScreenAndHubTests
 
             using var app = Program.BuildApplication(paths, previewMode: false, adbOverride: adb, channelFactoryOverride: factory, videoFactoryOverride: new FakeVideoProcessFactory());
             await app.Monitor.RunSingleIterationAsync(CancellationToken.None);
-            app.MainForm.SwitchPage(1);
 
-            Assert.Null(app.MainForm.Workbench!.Controller.SharedPhysicalScreenControl,
+            Assert.Null(app.MainForm.Workbench.Controller.SharedPhysicalScreenControl,
                 "Pre-API 35 must keep SharedPhysicalScreenControl null so direct scrcpy power path is used");
             await app.MainForm.PrepareExitAsync();
         });
@@ -141,7 +138,6 @@ internal static class PhysicalScreenAndHubTests
                     Assert.Equal(1, ReadPendingCount(paths.ScreenJournalPath), "Journal must survive failed restore");
                 }
 
-                // Fresh controller recovers once phone responds normally
                 state.RestoreFails = false;
                 state.RestoreNoop = false;
                 await using var hub = new ControlChannelHub(new FakeControlChannelFactory(state));
@@ -176,7 +172,6 @@ internal static class PhysicalScreenAndHubTests
             using var dir = new TempTestDirectory("screen-recovery");
             var paths = new AppPaths(dir.Path);
 
-            // 1. Legacy reset requires logical display ON readback before clearing journal
             {
                 var state = new FakeScenarioState { PanelOn = false, LegacyLogicalDisplayOn = false };
                 File.WriteAllText(paths.ScreenJournalPath, "[\"review-synthetic\"]");
@@ -188,7 +183,6 @@ internal static class PhysicalScreenAndHubTests
                 Assert.False(state.SnapshotCalls().Contains("panel-on"), "Must not send panel-on if legacy reset failed");
             }
 
-            // 2. Legacy recovery runs cmd display power-reset 0 when healthy
             {
                 var state = new FakeScenarioState { PanelOn = false, LegacyLogicalDisplayOn = true };
                 File.WriteAllText(paths.ScreenJournalPath, "[\"review-synthetic\"]");
@@ -199,7 +193,6 @@ internal static class PhysicalScreenAndHubTests
                 Assert.Equal(0, ReadPendingCount(paths.ScreenJournalPath));
             }
 
-            // 3. Failed OFF readback throws and retains journal
             {
                 var state = new FakeScenarioState { OffNoop = true };
                 File.WriteAllText(paths.ScreenJournalPath, "{}");
@@ -209,7 +202,6 @@ internal static class PhysicalScreenAndHubTests
                 Assert.Equal(1, ReadPendingCount(paths.ScreenJournalPath));
             }
 
-            // 4. Unknown physical panel state refuses OFF without changing device
             {
                 var state = new FakeScenarioState { UnknownPanel = true };
                 File.WriteAllText(paths.ScreenJournalPath, "{}");
@@ -220,7 +212,6 @@ internal static class PhysicalScreenAndHubTests
                 Assert.False(state.SnapshotCalls().Contains("panel-off"));
             }
 
-            // 5. Sleeping device on exit does not wake or send panel-on
             {
                 var state = new FakeScenarioState();
                 File.WriteAllText(paths.ScreenJournalPath, "{}");

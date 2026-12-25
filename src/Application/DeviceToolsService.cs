@@ -276,6 +276,67 @@ internal sealed class DeviceToolsService
         return remote;
     }
 
+    public async Task InstallApkAsync(string serial, string localApkPath, CancellationToken ct = default)
+    {
+        string fullPath = Path.GetFullPath(localApkPath);
+        if (!File.Exists(fullPath))
+        {
+            throw new IOException("APK 文件不存在：" + fullPath);
+        }
+
+        var raw = await _adb.RunRawForDeviceAsync(
+            serial,
+            ["install", "-r", fullPath],
+            ct,
+            TimeSpan.FromMinutes(10)).ConfigureAwait(false);
+
+        string combined = $"{raw.StandardOutput}\n{raw.StandardError}".Trim();
+        if (raw.ExitCode != 0 || combined.Contains("Failure [", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new IOException(string.IsNullOrWhiteSpace(combined) ? "APK 安装失败。" : combined);
+        }
+    }
+
+    public async Task<IReadOnlyList<string>> PushDroppedFilesAsync(
+        string serial,
+        IReadOnlyList<string> localPaths,
+        string remoteDirectory = "/sdcard/Download",
+        Action<int, int, string>? onProgress = null,
+        CancellationToken ct = default)
+    {
+        string safeDir = AndroidPathRules.ValidateSharedPath(remoteDirectory);
+        var uploaded = new List<string>(localPaths.Count);
+
+        for (int i = 0; i < localPaths.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            string local = localPaths[i];
+            if (!File.Exists(local))
+            {
+                continue;
+            }
+
+            onProgress?.Invoke(i + 1, localPaths.Count, Path.GetFileName(local));
+            string remote = await PushFileAsync(serial, local, safeDir, ct).ConfigureAwait(false);
+            uploaded.Add(remote);
+
+            try
+            {
+                await _adb.ShellAsync(
+                    serial,
+                    "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d " +
+                    AndroidPathRules.QuoteShell("file://" + remote),
+                    ct,
+                    TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+            }
+        }
+
+        return uploaded;
+    }
+
     internal static async Task PullCoreAsync(IAdbClient adb, string serial, string remotePath, string localPath, CancellationToken ct)
     {
         string safeRemote = AndroidPathRules.ValidateSharedPath(remotePath);

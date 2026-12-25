@@ -224,9 +224,15 @@ internal sealed class FakeControlChannel : IControlChannel
     public bool ThrowOnTouch { get; set; }
     public bool Disposed { get; private set; }
     public List<(long Id, TouchAction Action, Point Point)> SentTouches { get; } = [];
+    public List<(int Keycode, TouchAction Action, int MetaState)> SentKeycodes { get; } = [];
+    public List<string> SentTexts { get; } = [];
+    public List<(Point Point, float HScroll, float VScroll)> SentScrolls { get; } = [];
+    public List<(string Text, bool Paste)> SentClipboards { get; } = [];
+    public List<string> SentControlActions { get; } = [];
 
     public bool Connected => _connected && !Disposed;
     public event Action<string>? Disconnected;
+    public event Action<string>? ClipboardReceived;
 
     public FakeControlChannel(string serial, bool stayAwake, FakeScenarioState state)
     {
@@ -241,6 +247,8 @@ internal sealed class FakeControlChannel : IControlChannel
         Disconnected?.Invoke("simulated disconnect");
     }
 
+    public void SimulatePhoneClipboard(string text) => ClipboardReceived?.Invoke(text);
+
     public void SendTouch(long pointerId, TouchAction action, Point point, Size screenSize)
     {
         if (!Connected || ThrowOnTouch)
@@ -249,6 +257,86 @@ internal sealed class FakeControlChannel : IControlChannel
         }
 
         SentTouches.Add((pointerId, action, point));
+    }
+
+    public void SendKeycode(int keycode, TouchAction action, int metaState = 0, int repeat = 0)
+    {
+        EnsureConnected();
+        SentKeycodes.Add((keycode, action, metaState));
+    }
+
+    public void SendKeyTap(int keycode, int metaState = 0)
+    {
+        SendKeycode(keycode, TouchAction.Down, metaState);
+        SendKeycode(keycode, TouchAction.Up, metaState);
+    }
+
+    public void SendText(string text)
+    {
+        EnsureConnected();
+        SentTexts.Add(text);
+    }
+
+    public void SendScroll(Point point, Size screenSize, float hScroll, float vScroll)
+    {
+        EnsureConnected();
+        SentScrolls.Add((point, hScroll, vScroll));
+    }
+
+    public void SendBackOrScreenOn()
+    {
+        EnsureConnected();
+        SentControlActions.Add("back-or-screen-on");
+    }
+
+    public void ExpandNotifications()
+    {
+        EnsureConnected();
+        SentControlActions.Add("expand-notifications");
+    }
+
+    public void ExpandQuickSettings()
+    {
+        EnsureConnected();
+        SentControlActions.Add("expand-settings");
+    }
+
+    public void CollapsePanels()
+    {
+        EnsureConnected();
+        SentControlActions.Add("collapse-panels");
+    }
+
+    public void RequestClipboard(ScrcpyCopyKey copyKey = ScrcpyCopyKey.None)
+    {
+        EnsureConnected();
+        SentControlActions.Add("get-clipboard:" + copyKey);
+    }
+
+    public void SetClipboard(string text, bool paste)
+    {
+        EnsureConnected();
+        SentClipboards.Add((text, paste));
+    }
+
+    public void RotateDevice()
+    {
+        EnsureConnected();
+        SentControlActions.Add("rotate-device");
+    }
+
+    public void ResetVideo()
+    {
+        EnsureConnected();
+        SentControlActions.Add("reset-video");
+    }
+
+    private void EnsureConnected()
+    {
+        if (!Connected || ThrowOnTouch)
+        {
+            throw new IOException("触控连接已断开");
+        }
     }
 
     public async Task SetDisplayPowerAsync(bool on, CancellationToken ct = default)
@@ -331,6 +419,15 @@ internal sealed class FakeVideoProcess : IVideoProcess
 
 internal sealed class FakeVideoProcessFactory : IVideoProcessFactory
 {
-    public Task<IVideoProcess> StartAsync(string serial, Size initialScreen, CancellationToken ct = default) =>
-        Task.FromResult<IVideoProcess>(new FakeVideoProcess());
+    public EmulatorStreamOptions? LastOptions { get; private set; }
+
+    public Task<IVideoProcess> StartAsync(
+        string serial,
+        Size initialScreen,
+        EmulatorStreamOptions? options = null,
+        CancellationToken ct = default)
+    {
+        LastOptions = options;
+        return Task.FromResult<IVideoProcess>(new FakeVideoProcess());
+    }
 }

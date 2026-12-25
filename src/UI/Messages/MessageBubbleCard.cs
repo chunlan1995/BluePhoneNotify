@@ -255,7 +255,16 @@ internal sealed class MessageBubbleCard : Panel
         using var fill = new SolidBrush(currentFill);
         g.FillPath(fill, path);
 
-        using var pen = new Pen(currentBorder, 1f);
+        // Subtle left-edge category accent bar for instant visual scanning
+        float barH = Math.Max(16f * scale, Height - 22f * scale);
+        var barRect = new RectangleF(4.5f * scale, (Height - barH) / 2f, 3f * scale, barH);
+        using (var barPath = ThemeApplier.CreateRoundedRect(barRect, 1.5f * scale))
+        using (var barBrush = new SolidBrush(Color.FromArgb(_hovered ? 235 : 175, _badgeColor)))
+        {
+            g.FillPath(barBrush, barPath);
+        }
+
+        using var pen = new Pen(currentBorder, _hovered ? 1.25f : 1f);
         g.DrawPath(pen, path);
 
         // Draw crisp top-right semantic pill badge

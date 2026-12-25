@@ -1,0 +1,105 @@
+namespace PhoneNotify.Domain;
+
+internal sealed record EmulatorStreamOptions(
+    bool AudioEnabled = true,
+    string AudioCodec = "raw",
+    int AudioBufferMs = 15,
+    int MaxFps = 90,
+    int MaxVideoSize = 1600,
+    int VideoBitrateMbps = 12,
+    string VideoCodec = "h264",
+    bool LowLatencyEncoder = true)
+{
+    public static EmulatorStreamOptions Default { get; } = new();
+}
+
+internal sealed class EmulatorSettings
+{
+    public static readonly int[] SupportedFps = [60, 90, 120];
+    public static readonly int[] SupportedMaxSizes = [1280, 1600, 1920, 0];
+    public static readonly int[] SupportedBitratesMbps = [8, 12, 16, 32];
+    public static readonly string[] SupportedCodecs = ["h264", "h265"];
+    public static readonly string[] SupportedAudioCodecs = ["raw", "opus"];
+
+    public bool AudioEnabled { get; set; } = true;
+    public string AudioCodec { get; set; } = "raw";
+    public int AudioBufferMs { get; set; } = 15;
+
+    public int MaxFps { get; set; } = 90;
+    public int MaxVideoSize { get; set; } = 1600;
+    public int VideoBitrateMbps { get; set; } = 12;
+    public string VideoCodec { get; set; } = "h264";
+    public bool LowLatencyEncoder { get; set; } = true;
+
+    public bool AlwaysOnTop { get; set; }
+    public bool AutoSnapAspectRatio { get; set; } = true;
+    public bool ShowKeyHintsInPlay { get; set; } = true;
+    public int KeyHintOpacityPercent { get; set; } = 38;
+
+    public bool RightClickBackInBrowse { get; set; } = true;
+    public bool SyncClipboardFromPhone { get; set; } = true;
+    public bool TouchScrollFallback { get; set; }
+
+    public EmulatorStreamOptions ToStreamOptions()
+    {
+        Normalize();
+        return new EmulatorStreamOptions(
+            AudioEnabled,
+            AudioCodec,
+            AudioBufferMs,
+            MaxFps,
+            MaxVideoSize,
+            VideoBitrateMbps,
+            VideoCodec,
+            LowLatencyEncoder);
+    }
+
+    public void Normalize()
+    {
+        string audioCodec = (AudioCodec ?? "raw").Trim().ToLowerInvariant();
+        AudioCodec = SupportedAudioCodecs.Contains(audioCodec) ? audioCodec : "raw";
+        AudioBufferMs = Math.Clamp(AudioBufferMs <= 0 ? 15 : AudioBufferMs, 10, 120);
+
+        if (!SupportedFps.Contains(MaxFps))
+        {
+            MaxFps = Math.Clamp(MaxFps, 30, 240);
+        }
+
+        if (MaxVideoSize < 0)
+        {
+            MaxVideoSize = 1600;
+        }
+        else if (MaxVideoSize > 0 && MaxVideoSize < 640)
+        {
+            MaxVideoSize = 1280;
+        }
+
+        if (!SupportedBitratesMbps.Contains(VideoBitrateMbps))
+        {
+            VideoBitrateMbps = Math.Clamp(VideoBitrateMbps, 2, 64);
+        }
+
+        string codec = (VideoCodec ?? "h264").Trim().ToLowerInvariant();
+        VideoCodec = SupportedCodecs.Contains(codec) ? codec : "h264";
+        KeyHintOpacityPercent = Math.Clamp(KeyHintOpacityPercent, 15, 85);
+    }
+
+    public EmulatorSettings Clone() => new()
+    {
+        AudioEnabled = AudioEnabled,
+        AudioCodec = AudioCodec,
+        AudioBufferMs = AudioBufferMs,
+        MaxFps = MaxFps,
+        MaxVideoSize = MaxVideoSize,
+        VideoBitrateMbps = VideoBitrateMbps,
+        VideoCodec = VideoCodec,
+        LowLatencyEncoder = LowLatencyEncoder,
+        AlwaysOnTop = AlwaysOnTop,
+        AutoSnapAspectRatio = AutoSnapAspectRatio,
+        ShowKeyHintsInPlay = ShowKeyHintsInPlay,
+        KeyHintOpacityPercent = KeyHintOpacityPercent,
+        RightClickBackInBrowse = RightClickBackInBrowse,
+        SyncClipboardFromPhone = SyncClipboardFromPhone,
+        TouchScrollFallback = TouchScrollFallback
+    };
+}

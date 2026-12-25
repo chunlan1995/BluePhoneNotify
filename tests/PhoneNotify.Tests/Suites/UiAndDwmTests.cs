@@ -4,6 +4,7 @@ using PhoneNotify.Domain;
 using PhoneNotify.Infrastructure.Native;
 using PhoneNotify.Infrastructure.Runtime;
 using PhoneNotify.Tests.Fakes;
+using PhoneNotify.UI;
 using PhoneNotify.UI.Messages;
 using PhoneNotify.UI.Theme;
 using PhoneNotify.UI.Windowing;
@@ -96,11 +97,13 @@ internal static class UiAndDwmTests
             {
                 using var dir = new TempTestDirectory("caption");
                 using var app = Program.BuildApplication(new AppPaths(dir.Path), previewMode: true);
-                Assert.True(ThemeApplier.ApplyCaption(app.MainForm), "Win11 dark caption attributes must succeed");
+                Assert.True(ThemeApplier.ApplyCaption(app.MainForm), "Win11 dark caption attributes must succeed on MainForm");
+                Assert.True(ThemeApplier.ApplyCaption(app.MainForm.MessagesWindow), "Win11 dark caption must succeed on Messages sub-window");
+                Assert.True(ThemeApplier.ApplyCaption(app.MainForm.DeviceToolsWindow), "Win11 dark caption must succeed on DeviceTools sub-window");
             }
         });
 
-        runner.Add("DWM/LiveVideoSurface registration, zoom crop & hidden-page visibility", () =>
+        runner.Add("DWM/LiveVideoSurface registration, zoom crop, sub-window pop-out & clean overlay exit", () =>
         {
             using var source = new OffscreenHostWindow();
             using var host = new OffscreenHostWindow
@@ -124,42 +127,99 @@ internal static class UiAndDwmTests
 
             surface.Update(new Rectangle(0, 0, 640, 360), new Rectangle(0, 0, 900, 600), false);
             Assert.False(surface.Visible, "Hidden page must hide DWM thumbnail");
+
+            // Verify Emulator MainForm keeps Workbench visible when opening pop-out sub-windows, and hides overlay cleanly on exit
+            using var dir = new TempTestDirectory("overlay-clean");
+            using var app = Program.BuildApplication(new AppPaths(dir.Path), previewMode: true);
+            var main = app.MainForm;
+            main.StartPosition = FormStartPosition.Manual;
+            main.Location = new Point(-28000, -28000);
+            main.ShowInTaskbar = false;
+            main.Show();
+            System.Windows.Forms.Application.DoEvents();
+
+            main.Workbench.AttachExternalVideoForTesting(source.Handle);
+            main.Workbench.Controller.TrySetMode(WorkbenchMode.Edit, _ => false);
+            System.Windows.Forms.Application.DoEvents();
+            Assert.NotNull(main.Workbench.OverlayWindow, "Overlay window must attach for live video");
+            Assert.True(main.Workbench.OverlayWindow!.Visible, "Overlay must be visible on Emulator MainForm");
+
+            // Popping open Messages sub-window keeps MainForm Workbench visible simultaneously!
+            main.MessagesWindow.StartPosition = FormStartPosition.Manual;
+            main.MessagesWindow.Location = new Point(-27000, -27000);
+            main.MessagesWindow.ShowInTaskbar = false;
+            var msgWin = main.OpenMessagesWindow(showWindow: true);
+            System.Windows.Forms.Application.DoEvents();
+            Assert.True(msgWin.Visible, "Messages sub-window must pop out cleanly");
+            Assert.True(main.Workbench.Visible, "Emulator Workbench must stay visible when Messages sub-window pops out");
+            msgWin.Close(); // User closing sub-window hides it instead of destroying it
+            Assert.False(msgWin.Visible, "Closing Messages sub-window must hide it cleanly");
+            Assert.False(msgWin.IsDisposed, "Messages sub-window must remain reusable after hide");
+
+            main.Workbench.PrepareImmediateHideForExit();
+            Assert.False(main.Workbench.OverlayWindow.Visible, "PrepareImmediateHideForExit must hide overlay synchronously");
         });
 
-        runner.Add("Windowing/Non-modal WindowDragController, 8 resize edges, cancel & live viewport sync", () =>
+        runner.Add("Windowing/Dedicated Emulator MainForm zero-scaling Edit drawer, visible inputs, drag/resize & aspect-snap", () =>
         {
             using var dir = new TempTestDirectory("drag");
             using var app = Program.BuildApplication(new AppPaths(dir.Path), previewMode: true);
-            var monitor = app.MainForm;
-            monitor.CreateControl();
-            var originalSize = monitor.Size;
+            var main = app.MainForm;
+            main.StartPosition = FormStartPosition.Manual;
+            main.Location = new Point(-28000, -28000);
+            main.ShowInTaskbar = false;
+            main.Show();
+            System.Windows.Forms.Application.DoEvents();
 
-            monitor.SwitchPage(1);
-            Assert.Equal(originalSize, monitor.Size, "Entering workbench must not force window resize");
+            Assert.True(main.Workbench.Visible, "Workbench must be visible on startup");
 
-            var wb = monitor.Workbench!;
-            wb.SetupPreviewFrame(editing: false);
+            main.PreviewWorkbench(editing: false);
+            var wb = main.Workbench;
 
-            monitor.Size = new Size(850, 600);
-            monitor.PerformLayout();
+            main.Size = new Size(920, 640);
+            main.PerformLayout();
             wb.PerformLayout();
             var firstCanvasSize = wb.CanvasControl.Size;
+            int widthBeforeEdit = main.Width;
 
-            var drag = monitor.WindowDrag;
-            var before = monitor.Bounds;
+            // Entering Edit mode widens MainForm outward so _canvas.Size stays 100% constant AND exposes visible input boxes!
+            wb.Controller.TrySetMode(WorkbenchMode.Edit, _ => false);
+            main.PerformLayout();
+            wb.PerformLayout();
+            Assert.True(wb.EditorPanel.Visible, "Internal KeymapEditorPanel must be visible in Edit mode");
+            Assert.True(main.Width > widthBeforeEdit, "MainForm must expand outward to accommodate internal editor drawer");
+            Assert.Equal(firstCanvasSize, wb.CanvasControl.Size, "Entering Edit mode MUST NOT shrink or scale phone canvas!");
+            Assert.True(wb.EditorPanel.ProfileNameInput.Visible && wb.EditorPanel.ProfileNameInput.Width >= 140,
+                "Custom profile name input box must be visible in Edit drawer");
+            Assert.True(wb.EditorPanel.ActionNameInput.Visible && wb.EditorPanel.ActionNameInput.Width >= 180 && wb.EditorPanel.ActionNameInput.Height >= 28,
+                "Action name input box must be visible with generous dimensions");
+            Assert.True(wb.EditorPanel.KeyCaptureButton.Visible && wb.EditorPanel.KeyCaptureButton.Width >= 180 && wb.EditorPanel.KeyCaptureButton.Height >= 28,
+                "Key capture button must be visible with generous dimensions");
+
+            // Leaving Edit mode retracts MainForm width cleanly back to original size
+            wb.Controller.TrySetMode(WorkbenchMode.Browse, _ => false);
+            main.PerformLayout();
+            wb.PerformLayout();
+            Assert.False(wb.EditorPanel.Visible);
+            Assert.Equal(widthBeforeEdit, main.Width, "Leaving Edit mode must retract MainForm width cleanly");
+            Assert.Equal(firstCanvasSize, wb.CanvasControl.Size, "Leaving Edit mode must keep phone canvas size constant");
+
+            // Drag & resize verification on Emulator MainForm
+            var drag = main.WindowDrag;
+            var before = main.Bounds;
             var pointer = new Point(before.Left + 100, before.Top + 10);
 
             drag.Begin(NativeMethods.HtCaption, pointer);
             drag.Move(new Point(pointer.X + 37, pointer.Y + 29));
-            Assert.Equal(new Rectangle(before.Left + 37, before.Top + 29, before.Width, before.Height), monitor.Bounds,
-                "Caption drag must move window before release");
+            Assert.Equal(new Rectangle(before.Left + 37, before.Top + 29, before.Width, before.Height), main.Bounds,
+                "Caption drag must move MainForm before release");
 
             drag.End(cancel: true);
-            Assert.True(monitor.Bounds == before && !monitor.Capture, "Cancel must restore bounds and release capture");
+            Assert.True(main.Bounds == before && !main.Capture, "Cancel must restore bounds and release capture");
 
             drag.Begin(NativeMethods.HtBottomRight, pointer);
-            drag.Move(new Point(pointer.X + 1100 - before.Width, pointer.Y + 750 - before.Height));
-            Assert.Equal(new Size(1100, 750), monitor.Size, "Edge drag must resize before release");
+            drag.Move(new Point(pointer.X + 1180 - before.Width, pointer.Y + 780 - before.Height));
+            Assert.Equal(new Size(1180, 780), main.Size, "Edge drag must resize MainForm before release");
             drag.End(cancel: false);
 
             foreach (int edge in Enumerable.Range(NativeMethods.HtLeft, 8))
@@ -186,7 +246,16 @@ internal static class UiAndDwmTests
             }
 
             Assert.True(wb.CanvasControl.Width > firstCanvasSize.Width && wb.CanvasControl.Height > firstCanvasSize.Height,
-                "Canvas must grow during resize");
+                "Canvas must grow during MainForm resize");
+
+            wb.PreviewRotate(false); // 1080x1920 portrait
+            main.SnapToPhoneAspectRatio(userInitiated: true);
+            var portraitImgRect = wb.Controller.GetImageRect(wb.CanvasControl.ClientSize);
+            Assert.True(portraitImgRect.Height > portraitImgRect.Width, "Portrait phone snap must fit portrait viewport");
+
+            wb.PreviewRotate(true); // 1920x1080 landscape
+            main.SnapToPhoneAspectRatio(userInitiated: true);
+            Assert.True(main.Width > main.Height, "Landscape phone snap must adopt landscape-proportioned window");
 
             string beforeProfile = JsonSerializer.Serialize(wb.Controller.ActiveProfile);
             wb.PreviewZoom(2f);
@@ -226,17 +295,6 @@ internal static class UiAndDwmTests
 
             void ValidateLayout(Control c)
             {
-                if (c.Name == "SidebarNavigation")
-                {
-                    var buttons = c.Controls.Cast<Control>().ToArray();
-                    if (buttons.Length != 3 ||
-                        buttons.Any(b => b.Left != buttons[0].Left || b.Size != buttons[0].Size) ||
-                        buttons[1].Top - buttons[0].Bottom != buttons[2].Top - buttons[1].Bottom)
-                    {
-                        throw new InvalidOperationException($"[{name}] Sidebar button alignment/spacing differs");
-                    }
-                }
-
                 if (c is FlowLayoutPanel flow && !flow.AutoScroll)
                 {
                     foreach (Control child in flow.Controls)
@@ -271,93 +329,121 @@ internal static class UiAndDwmTests
         using var dir = new TempTestDirectory("preview");
         var paths = new AppPaths(dir.Path);
 
+        // 1. Primary Startup Emulator MainForm + Internal Keymap Editor Drawer (Zero-Scaling, Custom Profile Name, Special Keys)
         using (var app = Program.BuildApplication(paths, previewMode: true))
         {
             var form = app.MainForm;
-            form.PreviewMessages([
+            form.PreviewWorkbench(editing: false);
+            var wb = form.Workbench;
+
+            wb.Controller.ActiveProfile.Bindings.Add(new TouchBinding
+            {
+                Name = "背包地图",
+                Key = Keys.Tab,
+                Kind = TouchBindingKind.Tap,
+                X = 0.14f,
+                Y = 0.18f
+            });
+            wb.Controller.ActiveProfile.Bindings.Add(new TouchBinding
+            {
+                Name = "战术面板",
+                Key = Keys.Capital,
+                Kind = TouchBindingKind.Tap,
+                X = 0.24f,
+                Y = 0.18f
+            });
+            wb.Controller.ActiveProfile.Bindings.Add(new TouchBinding
+            {
+                Name = "闪避划屏",
+                Key = Keys.E,
+                Kind = TouchBindingKind.Swipe,
+                X = 0.68f,
+                Y = 0.72f,
+                EndX = 0.80f,
+                EndY = 0.56f,
+                SwipeDurationMs = 110
+            });
+
+            RenderAndValidate(form, "emulator-stream");
+
+            wb.PreviewZoom(2f);
+            RenderAndValidate(form, "emulator-stream-zoomed");
+
+            wb.PreviewZoom(1f);
+            RenderAndValidate(form, "emulator-stream-fit");
+            var canvasSizeBeforeEdit = wb.CanvasControl.Size;
+
+            wb.SetupPreviewFrame(editing: true);
+            form.PerformLayout();
+            wb.PerformLayout();
+            Assert.Equal(canvasSizeBeforeEdit, wb.CanvasControl.Size, "Entering Edit mode MUST NOT shrink or scale the phone canvas!");
+            RenderAndValidate(form, "emulator-editor");
+
+            wb.PreviewSelectTarget(MappingTargetKind.Touch, wb.Controller.ActiveProfile.Bindings.Count - 1);
+            RenderAndValidate(form, "emulator-swipe-settings");
+
+            wb.PreviewSelectTarget(MappingTargetKind.Aim);
+            RenderAndValidate(form, "emulator-aim-settings");
+
+            wb.PreviewSelectTarget(MappingTargetKind.Touch, wb.Controller.ActiveProfile.Bindings.Count - 3);
+            wb.PreviewRotate(false);
+            RenderAndValidate(form, "emulator-editor-portrait");
+
+            wb.PreviewRotate(true);
+            RenderAndValidate(form, "emulator-editor-landscape-return");
+
+            form.Scale(new SizeF(1.25f, 1.25f));
+            RenderAndValidate(form, "emulator-editor-scaled-125");
+
+            form.Scale(new SizeF(1.2f, 1.2f));
+            RenderAndValidate(form, "emulator-editor-scaled-150");
+        }
+
+        // 2. Pop-out Messages Sub-Window across standard, compact, recovery notice, 125% & 150% DPI
+        using (var app = Program.BuildApplication(paths, previewMode: true))
+        {
+            var msgWin = app.MainForm.PreviewMessages([
                 new PhoneMessage("preview1", "USB 测试手机", "短信", "10086", "您的验证码为 482916，5 分钟内有效。请勿向他人透露。", DateTimeOffset.Now),
                 new PhoneMessage("preview2", "USB 测试手机", "通知 / 日历", "日程提醒", "下午 3:00 · 项目讨论\n会议将在 15 分钟后开始。", DateTimeOffset.Now.AddMinutes(-8)),
                 new PhoneMessage("preview3", "USB 测试手机", "短信 / 已发送", "工作伙伴", "好的，稍后见。", DateTimeOffset.Now.AddMinutes(-12)),
                 new PhoneMessage("preview4", "USB 测试手机", "短信", "长消息预览", string.Join("\n", Enumerable.Repeat("每条消息独立显示。点击正文展开，再次点击收起；按住拖动浏览。", 12)), DateTimeOffset.Now.AddMinutes(-20))
             ]);
 
-            RenderAndValidate(form, "messages");
-            form.Size = new Size(850, 600);
-            RenderAndValidate(form, "messages-compact");
+            RenderAndValidate(msgWin, "messages");
+            msgWin.Size = new Size(720, 520);
+            RenderAndValidate(msgWin, "messages-compact");
 
-            form.PreviewWorkbench(editing: false);
-            RenderAndValidate(form, "workspace-page");
+            app.MainForm.Size = new Size(850, 600);
+            app.MainForm.PreviewWorkbench(editing: false);
+            RenderAndValidate(app.MainForm, "emulator-compact");
 
-            form.SwitchPage(0);
-            RenderAndValidate(form, "messages-return");
+            msgWin.Scale(new SizeF(1.25f, 1.25f));
+            RenderAndValidate(msgWin, "messages-scaled-125");
 
-            form.Scale(new SizeF(1.25f, 1.25f));
-            RenderAndValidate(form, "messages-scaled-125");
+            msgWin.Scale(new SizeF(1.2f, 1.2f));
+            RenderAndValidate(msgWin, "messages-scaled-150");
+        }
 
-            form.PreviewWorkbench(editing: false);
-            RenderAndValidate(form, "workspace-scaled-125");
-
-            form.Scale(new SizeF(1.2f, 1.2f));
-            RenderAndValidate(form, "workspace-scaled-150");
-
-            form.SwitchPage(0);
-            RenderAndValidate(form, "messages-scaled-150");
-
-            form.PreviewTools();
-            RenderAndValidate(form, "device-tools-scaled");
+        // 3. Pop-out Device & /sdcard Tools Sub-Window across standard, compact & high-DPI
+        using (var app = Program.BuildApplication(paths, previewMode: true))
+        {
+            var toolsWin = app.MainForm.PreviewTools();
+            RenderAndValidate(toolsWin, "device-tools");
+            toolsWin.Size = new Size(720, 520);
+            RenderAndValidate(toolsWin, "device-tools-compact");
+            toolsWin.Scale(new SizeF(1.25f, 1.25f));
+            RenderAndValidate(toolsWin, "device-tools-scaled");
         }
 
         using (var app = Program.BuildApplication(paths, previewMode: true))
         {
-            var form = app.MainForm;
-            form.PreviewTools();
-            RenderAndValidate(form, "device-tools");
-            form.Size = new Size(850, 600);
-            RenderAndValidate(form, "device-tools-compact");
-        }
-
-        using (var app = Program.BuildApplication(paths, previewMode: true))
-        {
-            var form = app.MainForm;
-            form.Size = new Size(850, 600);
-            form.PreviewRecoveryNotice();
-            RenderAndValidate(form, "history-recovered");
-        }
-
-        // Standalone workbench preview host for stream/editor/inspector/rotation layouts
-        using (var app = Program.BuildApplication(paths, previewMode: true))
-        {
-            var form = app.MainForm;
-            form.Size = new Size(1280, 820);
-            form.PreviewWorkbench(editing: false);
-            var wb = form.Workbench!;
-            RenderAndValidate(form, "stream");
-
-            wb.PreviewZoom(2f);
-            RenderAndValidate(form, "stream-zoomed");
-
-            wb.PreviewZoom(1f);
-            wb.SetupPreviewFrame(editing: true);
-            RenderAndValidate(form, "editor");
-
-            form.Size = new Size(1000, 640);
-            RenderAndValidate(form, "editor-compact");
-
-            wb.PreviewSelectTarget(MappingTargetKind.Aim);
-            RenderAndValidate(form, "aim-settings");
-
-            wb.PreviewSelectTarget(MappingTargetKind.Touch, 0);
-            RenderAndValidate(form, "tap-settings");
-
-            wb.PreviewRotate(false);
-            RenderAndValidate(form, "editor-portrait");
-
-            wb.PreviewRotate(true);
-            RenderAndValidate(form, "editor-landscape-return");
+            var msgWin = app.MainForm.PreviewRecoveryNotice();
+            msgWin.Size = new Size(760, 540);
+            RenderAndValidate(msgWin, "history-recovered");
         }
 
         File.WriteAllText(
             Path.Combine(outputDirectory, "result.txt"),
-            "PASS: offscreen WinForms render, synthetic data only; no ADB, no input automation");
+            "PASS: offscreen WinForms render (Dedicated Emulator MainForm + Pop-Out Messages & DeviceTools Sub-Windows), synthetic data only");
     }
 }

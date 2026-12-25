@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Text;
 using System.Text.Json;
 using PhoneNotify.Domain;
 using PhoneNotify.Domain.Parsers;
@@ -129,7 +130,7 @@ internal static class DomainAndParserTests
             Assert.Throws<IOException>(() => Mp4BoxValidator.Validate(file), "Truncated MP4 must be rejected");
         });
 
-        runner.Add("Parsers/StreamLogParser, ScrcpyPacketEncoder & StreamArguments", () =>
+        runner.Add("Parsers/StreamLogParser, ScrcpyPacketEncoder full protocol & StreamArguments audio/FPS", async () =>
         {
             Assert.Equal(0, StreamLogParser.ParseOrientation("INFO: Texture (D3D11VA): 1088x2400"));
             Assert.Equal(1, StreamLogParser.ParseOrientation("INFO: Texture (D3D11VA): 2400x1088"));
@@ -137,18 +138,106 @@ internal static class DomainAndParserTests
             Assert.Equal(-1, StreamLogParser.ParseOrientation("INFO: unrelated: 1080x2400"));
             Assert.Equal(-1, StreamLogParser.ParseOrientation("INFO: Texture: 0x2400"));
 
-            var args = ScrcpyVideoProcess.BuildArguments("usb", new Size(1080, 2400));
-            Assert.True(args.Contains("--window-borderless") &&
-                        args.Contains("--window-width=1080") &&
-                        args.Contains("--window-height=2400") &&
-                        args.Contains("--window-x=-32000") &&
-                        args.Contains("--window-y=-32000") &&
-                        args.Contains("--serial=usb"), "Stream args missing required flags");
+            var audioArgs = ScrcpyVideoProcess.BuildArguments(
+                "usb",
+                new Size(1080, 2400),
+                new EmulatorStreamOptions(
+                    AudioEnabled: true,
+                    AudioCodec: "raw",
+                    AudioBufferMs: 15,
+                    MaxFps: 120,
+                    MaxVideoSize: 1600,
+                    VideoBitrateMbps: 12,
+                    VideoCodec: "h264",
+                    LowLatencyEncoder: true));
+            Assert.True(audioArgs.Contains("--window-borderless") &&
+                        audioArgs.Contains("--window-width=720") &&
+                        audioArgs.Contains("--window-height=1600") &&
+                        audioArgs.Contains("--max-size=1600") &&
+                        audioArgs.Contains("--no-mipmaps") &&
+                        audioArgs.Contains("--video-buffer=0") &&
+                        audioArgs.Contains("--video-codec-options=low-latency=1,priority=0") &&
+                        audioArgs.Contains("--window-x=-32000") &&
+                        audioArgs.Contains("--window-y=-32000") &&
+                        audioArgs.Contains("--serial=usb") &&
+                        audioArgs.Contains("--audio-codec=raw") &&
+                        audioArgs.Contains("--audio-buffer=15") &&
+                        audioArgs.Contains("--audio-output-buffer=5") &&
+                        !audioArgs.Contains("--no-audio") &&
+                        audioArgs.Contains("--max-fps=120") &&
+                        audioArgs.Contains("--video-bit-rate=12M") &&
+                        audioArgs.Contains("--video-codec=h264"), "Low-latency RAW audio & video stream args missing required flags");
 
-            byte[] packet = ScrcpyPacketEncoder.Touch(7, TouchAction.Down, 100, 200, 2400, 1080);
-            Assert.Equal(32, packet.Length);
-            Assert.Equal((byte)2, packet[0]);
-            Assert.Equal(7L, BinaryPrimitives.ReadInt64BigEndian(packet.AsSpan(2)));
+            // Verify CoalesceWriteBatch merges consecutive Move packets for the same pointerId without dropping Down/Up
+            var rawBurst = new List<ScrcpyControlChannel.WriteItem>
+            {
+                new(ScrcpyPacketEncoder.Touch(2, TouchAction.Down, 500, 500, 2400, 1080), null),
+                new(ScrcpyPacketEncoder.Touch(2, TouchAction.Move, 510, 500, 2400, 1080), null),
+                new(ScrcpyPacketEncoder.Touch(1, TouchAction.Move, 200, 800, 2400, 1080), null),
+                new(ScrcpyPacketEncoder.Touch(2, TouchAction.Move, 525, 505, 2400, 1080), null),
+                new(ScrcpyPacketEncoder.Touch(2, TouchAction.Move, 540, 510, 2400, 1080), null),
+                new(ScrcpyPacketEncoder.Touch(2, TouchAction.Up, 540, 510, 2400, 1080), null)
+            };
+            var coalesced = ScrcpyControlChannel.CoalesceWriteBatch(rawBurst);
+            Assert.Equal(4, coalesced.Count, "3 consecutive Moves for pointer 2 must coalesce into 1 while keeping Down, pointer 1 Move, and Up");
+            Assert.Equal((byte)TouchAction.Down, coalesced[0].Payload[1]);
+            Assert.Equal((byte)TouchAction.Move, coalesced[1].Payload[1]);
+            Assert.Equal(540, BinaryPrimitives.ReadInt32BigEndian(coalesced[1].Payload.AsSpan(10)));
+            Assert.Equal(1L, BinaryPrimitives.ReadInt64BigEndian(coalesced[2].Payload.AsSpan(2)));
+            Assert.Equal((byte)TouchAction.Up, coalesced[3].Payload[1]);
+
+            var mutedArgs = ScrcpyVideoProcess.BuildArguments("usb", default, new EmulatorStreamOptions(AudioEnabled: false));
+            Assert.True(mutedArgs.Contains("--no-audio"), "Muted stream must pass --no-audio");
+
+            byte[] touch = ScrcpyPacketEncoder.Touch(7, TouchAction.Down, 100, 200, 2400, 1080);
+            Assert.Equal(32, touch.Length);
+            Assert.Equal((byte)2, touch[0]);
+            Assert.Equal(7L, BinaryPrimitives.ReadInt64BigEndian(touch.AsSpan(2)));
+
+            byte[] key = ScrcpyPacketEncoder.Keycode(TouchAction.Down, AndroidKeycodes.Home, 0, AndroidKeycodes.MetaCtrlOn);
+            Assert.Equal(14, key.Length);
+            Assert.Equal((byte)0, key[0]);
+            Assert.Equal(AndroidKeycodes.Home, BinaryPrimitives.ReadInt32BigEndian(key.AsSpan(2)));
+            Assert.Equal(AndroidKeycodes.MetaCtrlOn, BinaryPrimitives.ReadInt32BigEndian(key.AsSpan(10)));
+
+            byte[] scroll = ScrcpyPacketEncoder.Scroll(500, 600, 1080, 2400, 0f, -0.5f);
+            Assert.Equal(21, scroll.Length);
+            Assert.Equal((byte)3, scroll[0]);
+            Assert.Equal((short)-16384, BinaryPrimitives.ReadInt16BigEndian(scroll.AsSpan(15)));
+
+            // Multi-chunk UTF-8 rune-safe text splitting (> 300 bytes of 3-byte Chinese characters)
+            string longChinese = new string('中', 120); // 360 UTF-8 bytes -> must split cleanly into 300 + 60 without broken runes
+            var chunks = ScrcpyPacketEncoder.TextChunks(longChinese);
+            Assert.Equal(2, chunks.Count);
+            Assert.Equal(305, chunks[0].Length);
+            Assert.Equal(65, chunks[1].Length);
+
+            byte[] clip = ScrcpyPacketEncoder.SetClipboard("测试剪贴板中文粘贴", paste: true, sequence: 99);
+            Assert.Equal((byte)9, clip[0]);
+            Assert.Equal(99L, BinaryPrimitives.ReadInt64BigEndian(clip.AsSpan(1)));
+            Assert.Equal((byte)1, clip[9]);
+            int clipLen = BinaryPrimitives.ReadInt32BigEndian(clip.AsSpan(10));
+            Assert.Equal("测试剪贴板中文粘贴", Encoding.UTF8.GetString(clip.AsSpan(14, clipLen)));
+
+            // Verify DeviceMessage framing parser (TYPE_CLIPBOARD = 0, TYPE_ACK_CLIPBOARD = 1, TYPE_UHID_OUTPUT = 2)
+            using var deviceStream = new MemoryStream();
+            byte[] phoneClipBytes = Encoding.UTF8.GetBytes("来自手机的复制内容");
+            deviceStream.WriteByte(ScrcpyPacketEncoder.DeviceMsgClipboard);
+            var lenBytes = new byte[4];
+            BinaryPrimitives.WriteInt32BigEndian(lenBytes, phoneClipBytes.Length);
+            deviceStream.Write(lenBytes);
+            deviceStream.Write(phoneClipBytes);
+            // Append an ACK_CLIPBOARD (9 bytes) + UHID_OUTPUT (5 + 3 bytes)
+            deviceStream.Write([ScrcpyPacketEncoder.DeviceMsgAckClipboard, 0, 0, 0, 0, 0, 0, 0, 7]);
+            deviceStream.Write([ScrcpyPacketEncoder.DeviceMsgUhidOutput, 0, 1, 0, 3, 0xAA, 0xBB, 0xCC]);
+            deviceStream.Position = 0;
+
+            string? receivedClipboard = null;
+            Assert.True(await ScrcpyControlChannel.ReadSingleDeviceMessageAsync(deviceStream, s => receivedClipboard = s));
+            Assert.Equal("来自手机的复制内容", receivedClipboard);
+            Assert.True(await ScrcpyControlChannel.ReadSingleDeviceMessageAsync(deviceStream, null));
+            Assert.True(await ScrcpyControlChannel.ReadSingleDeviceMessageAsync(deviceStream, null));
+            Assert.False(await ScrcpyControlChannel.ReadSingleDeviceMessageAsync(deviceStream, null));
         });
 
         runner.Add("Runtime/BundledToolsExtractor preserves locked files and blocks ZipSlip", () =>
@@ -186,17 +275,62 @@ internal static class DomainAndParserTests
             Assert.Throws<IOException>(() => BundledToolsExtractor.ExtractMissing(evilZip, dir.Path), "ZipSlip must throw");
         });
 
-        runner.Add("Domain/GameProfile validation & GameProfileStore custom CRUD + legacy compatibility", () =>
+        runner.Add("Domain/GameProfile v2 extended widgets, 30+ bindings, EmulatorSettingsStore & legacy compatibility", () =>
         {
             new GameProfile().Validate();
             Assert.Throws<IOException>(() => new GameProfile { LookRange = float.NaN }.Validate(), "NaN LookRange must fail");
 
-            var reservedKey = new GameProfile();
-            reservedKey.Bindings[0].Key = Keys.W;
-            Assert.Throws<IOException>(() => reservedKey.Validate(), "Reserved key W must fail");
+            var conflictWithWheel = new GameProfile();
+            conflictWithWheel.Bindings[0].Key = Keys.W;
+            Assert.Throws<IOException>(() => conflictWithWheel.Validate(), "Key W must conflict while WASD wheel is enabled");
+
+            // Disabling joystick must immediately free WASD for normal skill bindings!
+            conflictWithWheel.WheelEnabled = false;
+            conflictWithWheel.Validate();
+
+            // Support 24+ bindings including mouse side buttons, WheelUp/WheelDown, TurboTap, Swipe, FreeLook
+            var richProfile = new GameProfile { Bindings = [] };
+            var keysToBind = new[]
+            {
+                Keys.LButton, Keys.RButton, Keys.MButton, Keys.XButton1, Keys.XButton2,
+                GameKeys.WheelUp, GameKeys.WheelDown,
+                Keys.Q, Keys.E, Keys.R, Keys.F, Keys.G, Keys.Z, Keys.X, Keys.C, Keys.V, Keys.B,
+                Keys.D1, Keys.D2, Keys.D3, Keys.D4, Keys.D5, Keys.Tab, Keys.Space
+            };
+            for (int i = 0; i < keysToBind.Length; i++)
+            {
+                richProfile.Bindings.Add(new TouchBinding
+                {
+                    Name = "键位" + i,
+                    Key = keysToBind[i],
+                    X = 0.1f + (i % 8) * 0.1f,
+                    Y = 0.2f + (i / 8) * 0.2f,
+                    Kind = i == 7 ? TouchBindingKind.TurboTap : i == 8 ? TouchBindingKind.Swipe : i == 15 ? TouchBindingKind.FreeLook : TouchBindingKind.Tap,
+                    TurboCps = 20,
+                    EndX = 0.5f,
+                    EndY = 0.3f,
+                    SwipeDurationMs = 120,
+                    FreeLookSensitivity = 1.25f
+                });
+            }
+            richProfile.Validate();
 
             using var dir = new TempTestDirectory("profiles");
-            // Simulate legacy mapping-arena.json without DisplayName property
+
+            // EmulatorSettingsStore roundtrip & clamping
+            var settingsStore = new EmulatorSettingsStore(Path.Combine(dir.Path, "emulator-settings.json"));
+            var defaultSettings = settingsStore.Load();
+            Assert.True(defaultSettings.AudioEnabled, "Audio forwarding should default to enabled");
+            defaultSettings.MaxFps = 120;
+            defaultSettings.VideoBitrateMbps = 32;
+            defaultSettings.KeyHintOpacityPercent = 999; // clamped to 85
+            settingsStore.Save(defaultSettings);
+            var reloadedSettings = settingsStore.Load();
+            Assert.Equal(120, reloadedSettings.MaxFps);
+            Assert.Equal(32, reloadedSettings.VideoBitrateMbps);
+            Assert.Equal(85, reloadedSettings.KeyHintOpacityPercent);
+
+            // Simulate legacy mapping-arena.json without DisplayName or new fields
             File.WriteAllText(Path.Combine(dir.Path, "mapping-arena.json"), JsonSerializer.Serialize(new
             {
                 Fps = true,
@@ -214,23 +348,40 @@ internal static class DomainAndParserTests
 
             var store = new GameProfileStore(dir.Path);
             var initial = store.ListProfiles();
-            Assert.Equal(2, initial.Count);
-            Assert.Equal("FPS 默认", initial[0].DisplayName);
-            var loadedLegacy = store.Load(initial[0]);
+            Assert.Equal(3, initial.Count);
+            Assert.Equal("default", initial[0].Id);
+            Assert.Equal("Default 默认", initial[0].DisplayName);
+            Assert.Equal("FPS 默认", initial[1].DisplayName);
+
+            // Default profile automatically seeds from existing mapping-arena.json when mapping-default.json does not exist yet
+            var seededDefault = store.Load(initial[0]);
+            Assert.Equal(1, seededDefault.Bindings.Count);
+            Assert.Equal("开火", seededDefault.Bindings[0].Name);
+
+            var loadedLegacy = store.Load(initial[1]);
             Assert.Equal(1, loadedLegacy.Bindings.Count);
             Assert.Equal("开火", loadedLegacy.Bindings[0].Name);
+            Assert.Equal(CameraControlMode.FpsLocked, loadedLegacy.EffectiveCameraMode);
 
             var created = store.Create("自定义方案 A", loadedLegacy);
-            Assert.Equal(3, store.ListProfiles().Count);
+            Assert.Equal(4, store.ListProfiles().Count);
             var loadedCustom = store.Load(created);
             Assert.Equal("自定义方案 A", loadedCustom.DisplayName);
+
+            // SaveAsDefault writes mapping-default.json directly
+            loadedCustom.WheelX = 0.24f;
+            var savedDef = store.SaveAsDefault(loadedCustom);
+            Assert.Equal("default", savedDef.Id);
+            Assert.True(File.Exists(Path.Combine(dir.Path, "mapping-default.json")));
+            Assert.True(Math.Abs(store.Load(savedDef).WheelX - 0.24f) < 0.001f);
 
             var renamed = store.Rename(created, "自定义方案 B", loadedCustom);
             Assert.True(store.ListProfiles().Any(p => p.Id == renamed.Id && p.DisplayName == "自定义方案 B"), "Renamed profile should persist");
 
-            Assert.Throws<IOException>(() => store.Delete(initial[0]), "Built-in profile cannot be deleted");
+            Assert.Throws<IOException>(() => store.Delete(initial[0]), "Built-in default profile cannot be deleted");
+            Assert.Throws<IOException>(() => store.Delete(initial[1]), "Built-in arena profile cannot be deleted");
             store.Delete(renamed);
-            Assert.Equal(2, store.ListProfiles().Count);
+            Assert.Equal(3, store.ListProfiles().Count);
         });
     }
 }

@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <ApplicationIcon>..\..\src\Assets\app.ico</ApplicationIcon>
+    <Product>BluePhoneNotify Setup</Product>
+    <AssemblyTitle>BluePhoneNotify Setup</AssemblyTitle>
+    <Version Condition="'$(ReleaseVersion)' == ''">2.0.0</Version>
+    <Version Condition="'$(ReleaseVersion)' != ''">$(ReleaseVersion)</Version>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\src\Assets\app.ico" LogicalName="app.ico" />
+    <EmbeddedResource Include="$(PayloadZipPath)" LogicalName="payload.zip" Condition="'$(PayloadZipPath)' != '' and Exists('$(PayloadZipPath)')" />
+  </ItemGroup>
+</Project>

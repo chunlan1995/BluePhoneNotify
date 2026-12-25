@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using PhoneNotify.Application;
 using PhoneNotify.Domain;
@@ -11,20 +12,96 @@ using PhoneNotify.UI.Workbench;
 
 namespace PhoneNotify.UI;
 
+/// <summary>
+/// Reusable dark-themed modeless secondary window hosting auxiliary tools (SMS/Notifications or Device & /sdcard Manager)
+/// so the primary Phone Emulator window stays continuously visible without page-switching interruptions.
+/// </summary>
+internal sealed class SecondaryFeatureForm : Form
+{
+    private readonly WindowDragController _windowDrag;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool AllowDestroy { get; set; }
+
+    public SecondaryFeatureForm(string title, Control content, Size logicalClientSize, Size minSize)
+    {
+        _windowDrag = new WindowDragController(this);
+
+        int ScaleDpi(int v) => (int)Math.Round(v * DeviceDpi / 96f);
+
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96f, 96f);
+        Font = Typography.Body;
+        Icon = BrandVisuals.AppIcon;
+        Text = title;
+        ClientSize = new Size(ScaleDpi(logicalClientSize.Width), ScaleDpi(logicalClientSize.Height));
+        MinimumSize = minSize;
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = ThemePalette.Background;
+        ForeColor = ThemePalette.Text;
+        KeyPreview = true;
+
+        var root = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = ThemePalette.Background,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        content.Dock = DockStyle.Fill;
+        content.Visible = true;
+        root.Controls.Add(content);
+        Controls.Add(root);
+
+        FormClosing += (_, e) =>
+        {
+            if (!AllowDestroy && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+            }
+        };
+
+        ThemeApplier.Apply(this);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (_windowDrag.HandleMessage(ref m))
+        {
+            return;
+        }
+
+        base.WndProc(ref m);
+    }
+}
+
+/// <summary>
+/// Dedicated Phone Emulator Main Window.
+/// Launches directly into the real-time Phone Emulator while providing one-click pop-out sub-windows
+/// for SMS/Notification Sync and Device Telemetry & /sdcard File Management.
+/// </summary>
 internal sealed class MainForm : Form
 {
     private readonly AppPaths _paths;
     private readonly DeviceMonitorService _monitor;
-    private readonly Func<WorkbenchView> _workbenchFactory;
+    private readonly WorkbenchView _workbench;
     private readonly bool _previewMode;
 
-    private readonly TableLayoutPanel _shell;
+    private readonly Panel _shell;
+    private readonly TableLayoutPanel _topNavBar;
     private readonly Panel _messagesPage;
     private readonly MessageBrowserView _messageBrowser = new();
     private readonly DeviceToolsView _deviceToolsPage;
-    private readonly ModernButton _inboxNav;
-    private readonly ModernButton _workbenchNav;
-    private readonly ModernButton _toolsNav;
+    private readonly SecondaryFeatureForm _messagesWindow;
+    private readonly SecondaryFeatureForm _deviceToolsWindow;
+
+    private readonly ModernButton _inboxPopupButton;
+    private readonly ModernButton _toolsPopupButton;
+    private readonly StatusPillBadge _topStatusPill = new()
+    {
+        BackColor = ThemePalette.Sidebar,
+        Margin = new Padding(0, 3, 8, 0)
+    };
 
     private readonly Label _statusLabel = new()
     {
@@ -73,9 +150,8 @@ internal sealed class MainForm : Form
         BackColor = ThemePalette.Surface,
         Margin = new Padding(0, 4, 10, 0)
     };
-    private readonly CheckBox _autoScreenOffCheck = new()
+    private readonly ModernCheckBox _autoScreenOffCheck = new()
     {
-        AutoSize = true,
         Checked = true,
         Text = "自动关屏",
         BackColor = ThemePalette.Surface,
@@ -86,22 +162,29 @@ internal sealed class MainForm : Form
 
     private readonly NotifyIcon _trayIcon = new()
     {
-        Icon = SystemIcons.Information,
-        Text = "手机消息同步",
+        Icon = BrandVisuals.AppIcon,
+        Text = "BluePhoneNotify · 手机模拟器与消息同步",
         Visible = false
     };
     private readonly ContextMenuStrip _trayMenu = new();
     private readonly WindowDragController _windowDrag;
     private RegisteredWaitHandle? _wakeRegistration;
 
-    private WorkbenchView? _workbenchView;
-    private bool _exiting;
-    private bool _finishingRecording;
+    private bool _fullScreen;
+    private FormBorderStyle _savedBorderStyle = FormBorderStyle.Sizable;
+    private FormWindowState _savedWindowState = FormWindowState.Normal;
+    private Rectangle _savedBounds;
+    private int _appliedEditWidthDelta;
+    private string? _lastAutoConnectSerial;
+    private bool _forceExitConfirmed;
     private bool _finishingExit;
     private bool _exitReady;
 
+    public bool IsFullScreen => _fullScreen;
     internal WindowDragController WindowDrag => _windowDrag;
-    internal WorkbenchView? Workbench => _workbenchView;
+    internal WorkbenchView Workbench => _workbench;
+    internal SecondaryFeatureForm MessagesWindow => _messagesWindow;
+    internal SecondaryFeatureForm DeviceToolsWindow => _deviceToolsWindow;
     internal string StatusText => _statusLabel.Text;
     internal string ScreenStateText => _screenStateLabel.Text;
     internal string RecoveryNoticeText => _recoveryNotice.Text;
@@ -118,138 +201,168 @@ internal sealed class MainForm : Form
     {
         _paths = paths;
         _monitor = monitor;
-        _workbenchFactory = workbenchFactory;
         _previewMode = previewMode;
 
         _windowDrag = new WindowDragController(this);
-        _deviceToolsPage = new DeviceToolsView(toolsService, previewMode) { Visible = false };
+        _workbench = workbenchFactory();
+        ConfigureWorkbenchScreenDelegates(_workbench);
+
+        int ScaleDpi(int v) => (int)Math.Round(v * DeviceDpi / 96f);
 
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96f, 96f);
         Font = Typography.Body;
-        Text = "PhoneNotify";
-        Width = 1120;
-        Height = 790;
+        Icon = BrandVisuals.AppIcon;
+        Text = "BluePhoneNotify · 手机模拟器";
+        ClientSize = new Size(ScaleDpi(1180), ScaleDpi(760));
         MinimumSize = new Size(850, 600);
+        StartPosition = FormStartPosition.CenterScreen;
         BackColor = ThemePalette.Background;
         ForeColor = ThemePalette.Text;
         KeyPreview = true;
+        TopMost = _workbench.Controller.Settings.AlwaysOnTop;
 
-        int ScaleDpi(int v) => (int)Math.Round(v * DeviceDpi / 96f);
-
-        _shell = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
-        _shell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ScaleDpi(160)));
-        _shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        _shell.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        Controls.Add(_shell);
-
-        // Sidebar with crisp 1px right divider
-        var rail = new Panel
-        {
-            Margin = Padding.Empty,
-            Dock = DockStyle.Fill,
-            BackColor = ThemePalette.Sidebar,
-            Padding = new Padding(ScaleDpi(10), ScaleDpi(18), ScaleDpi(10), ScaleDpi(14))
-        };
-        rail.Paint += (_, e) =>
-        {
-            using var pen = new Pen(ThemePalette.Divider, 1f);
-            e.Graphics.DrawLine(pen, rail.Width - 1, 0, rail.Width - 1, rail.Height);
-        };
-
-        var brand = new Label
-        {
-            Text = "PhoneNotify",
-            AutoSize = true,
-            Font = Typography.Brand,
-            ForeColor = ThemePalette.Text,
-            Dock = DockStyle.Top,
-            Padding = new Padding(ScaleDpi(6), 0, 0, 0),
-            Height = ScaleDpi(36)
-        };
-        var navigation = new FlowLayoutPanel
-        {
-            Name = "SidebarNavigation",
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.TopDown,
-            WrapContents = false,
-            Padding = new Padding(0, ScaleDpi(16), 0, 0)
-        };
-
-        var navSize = new Size(ScaleDpi(138), ScaleDpi(36));
-        _inboxNav = ModernButton.CreateNavigation("✉  消息", navSize, selected: true);
-        _workbenchNav = ModernButton.CreateNavigation("▣  手机工作台", navSize);
-        _toolsNav = ModernButton.CreateNavigation("⚙  设备与文件", navSize);
-        navigation.Controls.AddRange([_inboxNav, _workbenchNav, _toolsNav]);
-
-        var railNote = new Label
-        {
-            Dock = DockStyle.Bottom,
-            AutoSize = true,
-            MaximumSize = new Size(ScaleDpi(138), 0),
-            Padding = new Padding(ScaleDpi(6), 0, 0, 0),
-            Text = "USB 本地同步\n数据仅存本机",
-            ForeColor = ThemePalette.Muted,
-            Font = Typography.Caption
-        };
-        rail.Controls.Add(navigation);
-        rail.Controls.Add(brand);
-        rail.Controls.Add(railNote);
-        _shell.Controls.Add(rail, 0, 0);
-
-        // Pages
+        // Build pop-out sub-windows for Messages Sync and Device Tools
         _messagesPage = BuildMessagesPage(ScaleDpi);
-        _shell.Controls.Add(_messagesPage, 1, 0);
-        _shell.Controls.Add(_deviceToolsPage, 1, 0);
-
-        // Navigation events
-        _inboxNav.Click += (_, _) =>
+        _messagesWindow = new SecondaryFeatureForm(
+            "PhoneNotify · 消息同步",
+            _messagesPage,
+            new Size(920, 650),
+            new Size(680, 480));
+        _messagesWindow.KeyDown += (_, e) =>
         {
-            SwitchPage(0);
-            _messageBrowser.FocusSearch();
-        };
-        _workbenchNav.Click += (_, _) => SwitchPage(1);
-        _toolsNav.Click += (_, _) => SwitchPage(2);
-
-        // Window lifecycle & live video sync
-        Move += (_, _) => _workbenchView?.QueueFitLive();
-        Resize += (_, _) => _workbenchView?.QueueFitLive();
-        ResizeBegin += (_, _) => _workbenchView?.BeginWindowChange();
-        ResizeEnd += (_, _) => _workbenchView?.FitLiveVideo();
-        VisibleChanged += (_, _) =>
-        {
-            if (!Visible)
-            {
-                _workbenchView?.SuspendPage();
-            }
-
-            _workbenchView?.FitLiveVideo();
-        };
-
-        KeyDown += (_, e) =>
-        {
-            if (_workbenchView?.Visible == true)
-            {
-                _workbenchView.HandleKeyDown(e);
-                return;
-            }
-
-            if (e.Control && e.KeyCode == Keys.F && _messagesPage.Visible)
+            if (e.Control && e.KeyCode == Keys.F)
             {
                 _messageBrowser.FocusSearch();
                 e.SuppressKeyPress = true;
             }
         };
 
-        // Tray setup
-        _trayMenu.Items.Add("显示窗口", null, (_, _) => BringToFrontFromTray());
-        _trayMenu.Items.Add("退出", null, (_, _) =>
+        _deviceToolsPage = new DeviceToolsView(toolsService, previewMode);
+        _deviceToolsWindow = new SecondaryFeatureForm(
+            "PhoneNotify · 设备与文件",
+            _deviceToolsPage,
+            new Size(940, 680),
+            new Size(700, 500));
+
+        // Single root panel so offscreen DrawToBitmap(Controls[0]) captures both TopNavBar and Emulator Workbench
+        _shell = new Panel
         {
-            _exiting = true;
-            Close();
-        });
+            Dock = DockStyle.Fill,
+            BackColor = ThemePalette.Background,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        Controls.Add(_shell);
+
+        // Top Bar: Brand + Sub-Window Pop-out Triggers [✉ 消息同步 ↗] [⚙ 设备与文件 ↗] + Right Screen Status & Tray Hide
+        _topNavBar = new TableLayoutPanel
+        {
+            Name = "TopNavigationBar",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = ThemePalette.Sidebar,
+            Padding = new Padding(ScaleDpi(10), ScaleDpi(5), ScaleDpi(8), ScaleDpi(6)),
+            Margin = Padding.Empty
+        };
+        _topNavBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        _topNavBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _topNavBar.Paint += (_, e) =>
+        {
+            using var pen = new Pen(ThemePalette.Divider, 1f);
+            e.Graphics.DrawLine(pen, 0, _topNavBar.Height - 1, _topNavBar.Width, _topNavBar.Height - 1);
+        };
+
+        var leftNavFlow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            BackColor = ThemePalette.Sidebar,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+
+        var brandEmblem = new Panel
+        {
+            Size = new Size(ScaleDpi(22), ScaleDpi(22)),
+            BackColor = ThemePalette.Sidebar,
+            Margin = new Padding(ScaleDpi(2), ScaleDpi(3), ScaleDpi(6), 0)
+        };
+        brandEmblem.Paint += (_, e) => BrandVisuals.DrawEmblem(e.Graphics, new RectangleF(1f, 1f, brandEmblem.Width - 2f, brandEmblem.Height - 2f));
+
+        var brand = new Label
+        {
+            Text = "PhoneNotify",
+            AutoSize = true,
+            Font = Typography.SectionTitle,
+            ForeColor = ThemePalette.Text,
+            BackColor = ThemePalette.Sidebar,
+            Margin = new Padding(0, ScaleDpi(3), ScaleDpi(8), ScaleDpi(2))
+        };
+
+        _inboxPopupButton = ModernButton.Create("✉ 消息同步 ↗", compact: true);
+        _toolsPopupButton = ModernButton.Create("⚙ 设备与文件 ↗", compact: true);
+        leftNavFlow.Controls.AddRange([brandEmblem, brand, _inboxPopupButton, _toolsPopupButton]);
+
+        var rightNavFlow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = false,
+            BackColor = ThemePalette.Sidebar,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+
+        _topStatusPill.SetBadge("待连接", ThemePalette.Muted);
+
+        var trayHideBtn = ModernButton.Create("隐藏托盘", compact: true);
+        trayHideBtn.StyleKind = ButtonStyleKind.Subtle;
+        trayHideBtn.BackColor = ThemePalette.Sidebar;
+        trayHideBtn.Margin = Padding.Empty;
+        trayHideBtn.Click += (_, _) => HideToTray();
+
+        rightNavFlow.Controls.AddRange([_topStatusPill, trayHideBtn]);
+
+        _topNavBar.Controls.Add(leftNavFlow, 0, 0);
+        _topNavBar.Controls.Add(rightNavFlow, 1, 0);
+
+        _workbench.Dock = DockStyle.Fill;
+        _workbench.Visible = true;
+
+        // Reverse DockStyle insertion on _shell
+        _shell.Controls.Add(_workbench);
+        _shell.Controls.Add(_topNavBar);
+
+        // Pop-out sub-window triggers
+        _inboxPopupButton.Click += (_, _) => OpenMessagesWindow(showWindow: true);
+        _toolsPopupButton.Click += (_, _) => OpenDeviceToolsWindow(showWindow: true);
+
+        _messagesWindow.VisibleChanged += (_, _) =>
+        {
+            _inboxPopupButton.Selected = _messagesWindow.Visible;
+            _inboxPopupButton.Invalidate();
+        };
+        _deviceToolsWindow.VisibleChanged += (_, _) =>
+        {
+            _toolsPopupButton.Selected = _deviceToolsWindow.Visible;
+            _toolsPopupButton.Invalidate();
+        };
+
+        WireWorkbenchHostEvents();
+
+        // System Tray Menu
+        _trayMenu.Items.Add("显示手机模拟器", null, (_, _) => BringToFrontFromTray());
+        _trayMenu.Items.Add("打开消息同步窗口", null, (_, _) => OpenMessagesWindow(showWindow: true));
+        _trayMenu.Items.Add("打开设备与文件窗口", null, (_, _) => OpenDeviceToolsWindow(showWindow: true));
+        _trayMenu.Items.Add(new ToolStripSeparator());
+        _trayMenu.Items.Add("退出程序", null, (_, _) => Close());
         ThemeApplier.Apply(_trayMenu);
         _trayIcon.ContextMenuStrip = _trayMenu;
         _trayIcon.Visible = !_previewMode;
@@ -272,87 +385,330 @@ internal sealed class MainForm : Form
         ThemeApplier.Apply(this);
     }
 
-    public void SwitchPage(int pageIndex)
+    public SecondaryFeatureForm OpenMessagesWindow(bool showWindow = true)
     {
-        bool showWorkbench = pageIndex == 1;
-        if (showWorkbench && _workbenchView == null)
+        if (showWindow)
         {
-            _workbenchView = _workbenchFactory();
-            ConfigureWorkbenchScreenDelegates(_workbenchView);
-            _workbenchView.UpdatePhysicalScreenText(_screenStateLabel.Text);
-            _shell.Controls.Add(_workbenchView, 1, 0);
-        }
-
-        if (!showWorkbench)
-        {
-            _workbenchView?.SuspendPage();
-        }
-
-        _messagesPage.Visible = pageIndex == 0;
-        _deviceToolsPage.Visible = pageIndex == 2;
-        if (pageIndex == 2)
-        {
-            _deviceToolsPage.BringToFront();
-        }
-
-        if (_workbenchView != null)
-        {
-            _workbenchView.Visible = showWorkbench;
-            if (showWorkbench)
+            _workbench.Controller.ExitPlayModeIfActive();
+            _messagesWindow.TopMost = TopMost;
+            if (!_messagesWindow.Visible)
             {
-                _workbenchView.BringToFront();
-                if (!_previewMode)
+                _messagesWindow.Show();
+            }
+
+            if (_messagesWindow.WindowState == FormWindowState.Minimized)
+            {
+                _messagesWindow.WindowState = FormWindowState.Normal;
+            }
+
+            _messagesWindow.BringToFront();
+            _messagesWindow.Activate();
+            _messageBrowser.FocusSearch();
+        }
+
+        return _messagesWindow;
+    }
+
+    public SecondaryFeatureForm OpenDeviceToolsWindow(bool showWindow = true)
+    {
+        if (showWindow)
+        {
+            _workbench.Controller.ExitPlayModeIfActive();
+            _deviceToolsWindow.TopMost = TopMost;
+            if (!_deviceToolsWindow.Visible)
+            {
+                _deviceToolsWindow.Show();
+            }
+
+            if (_deviceToolsWindow.WindowState == FormWindowState.Minimized)
+            {
+                _deviceToolsWindow.WindowState = FormWindowState.Normal;
+            }
+
+            _deviceToolsWindow.BringToFront();
+            _deviceToolsWindow.Activate();
+        }
+
+        return _deviceToolsWindow;
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (_workbench.ProcessHostCmdKey(msg.HWnd, keyData))
+        {
+            return true;
+        }
+
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    private void WireWorkbenchHostEvents()
+    {
+        _workbench.AlwaysOnTopChanged += topMost =>
+        {
+            TopMost = topMost;
+            if (_messagesWindow.Visible)
+            {
+                _messagesWindow.TopMost = topMost;
+            }
+
+            if (_deviceToolsWindow.Visible)
+            {
+                _deviceToolsWindow.TopMost = topMost;
+            }
+        };
+        _workbench.ToggleFullScreenRequested += ToggleFullScreen;
+        _workbench.SnapAspectRatioRequested += () => SnapToPhoneAspectRatio(userInitiated: true);
+        _workbench.EditDrawerToggled += OnEditDrawerToggled;
+        _workbench.PhoneOrientationApplied += () =>
+        {
+            if (!_fullScreen && _workbench.Controller.Settings.AutoSnapAspectRatio)
+            {
+                SnapToPhoneAspectRatio(userInitiated: false);
+            }
+        };
+        _workbench.Controller.ModeChanged += _ =>
+        {
+            UpdateWindowTitle();
+            RefreshTopStatusPill();
+        };
+        _workbench.Controller.VideoAttached += () => UiAsyncHelper.MarshalToUi(this, RefreshTopStatusPill);
+        _workbench.Controller.SessionStopped += () => UiAsyncHelper.MarshalToUi(this, RefreshTopStatusPill);
+
+        HandleCreated += (_, _) => _workbench.RawInput.Register(Handle);
+        Move += (_, _) => _workbench.QueueFitLive();
+        Resize += (_, _) => _workbench.QueueFitLive();
+        ResizeBegin += (_, _) => _workbench.BeginWindowChange();
+        ResizeEnd += (_, _) => _workbench.FitLiveVideo();
+        VisibleChanged += (_, _) =>
+        {
+            if (!Visible)
+            {
+                _workbench.SuspendPage();
+            }
+            else
+            {
+                _workbench.FitLiveVideo();
+            }
+        };
+
+        KeyDown += (_, e) => _workbench.HandleKeyDown(e);
+        KeyPress += (_, e) => _workbench.HandleKeyPress(e);
+    }
+
+    private void OnEditDrawerToggled(bool opening, int drawerWidth)
+    {
+        if (_fullScreen || WindowState != FormWindowState.Normal)
+        {
+            _appliedEditWidthDelta = 0;
+            return;
+        }
+
+        if (opening)
+        {
+            if (!Visible)
+            {
+                _appliedEditWidthDelta = drawerWidth;
+                Width += drawerWidth;
+            }
+            else
+            {
+                var workArea = Screen.FromControl(this).WorkingArea;
+                int targetWidth = Math.Min(workArea.Width, Width + drawerWidth);
+                int delta = Math.Max(0, targetWidth - Width);
+                int newLeft = Left;
+                if (Left >= workArea.Left && Left + targetWidth > workArea.Right)
                 {
-                    UiAsyncHelper.RunSafe(this, () => _workbenchView.EnsureSessionAsync());
+                    newLeft = Math.Max(workArea.Left, workArea.Right - targetWidth);
                 }
+
+                _appliedEditWidthDelta = delta;
+                Bounds = new Rectangle(newLeft, Top, targetWidth, Height);
+            }
+        }
+        else if (_appliedEditWidthDelta > 0)
+        {
+            int shrink = _appliedEditWidthDelta;
+            _appliedEditWidthDelta = 0;
+            Width = Math.Max(MinimumSize.Width, Width - shrink);
+        }
+        else
+        {
+            _appliedEditWidthDelta = 0;
+        }
+    }
+
+    public void ToggleFullScreen()
+    {
+        _workbench.BeginWindowChange();
+
+        if (!_fullScreen)
+        {
+            if (_workbench.Controller.Mode == WorkbenchMode.Edit)
+            {
+                _workbench.Controller.TrySetMode(WorkbenchMode.Browse, _ => false);
+            }
+
+            _savedBorderStyle = FormBorderStyle;
+            _savedWindowState = WindowState;
+            _savedBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+
+            _fullScreen = true;
+            _topNavBar.Visible = false;
+            _workbench.SetImmersiveChromeHidden(true);
+            WindowState = FormWindowState.Normal;
+            FormBorderStyle = FormBorderStyle.None;
+            Bounds = Screen.FromControl(this).Bounds;
+        }
+        else
+        {
+            _fullScreen = false;
+            FormBorderStyle = _savedBorderStyle;
+            _topNavBar.Visible = true;
+            _workbench.SetImmersiveChromeHidden(false);
+            if (_savedBounds.Width > 0 && _savedBounds.Height > 0)
+            {
+                Bounds = _savedBounds;
+            }
+
+            WindowState = _savedWindowState;
+        }
+
+        _workbench.FitLiveVideo();
+    }
+
+    public void SnapToPhoneAspectRatio(bool userInitiated)
+    {
+        var phone = _workbench.Controller.PhoneScreenSize;
+        if (phone.Width <= 0 ||
+            phone.Height <= 0 ||
+            _fullScreen ||
+            WindowState == FormWindowState.Maximized)
+        {
+            return;
+        }
+
+        if (_workbench.Controller.Mode == WorkbenchMode.Edit && !userInitiated)
+        {
+            return;
+        }
+
+        PerformLayout();
+        _workbench.PerformLayout();
+
+        var canvasSize = _workbench.CanvasControl.ClientSize;
+        int chromeW = Math.Max(40, Width - canvasSize.Width);
+        int chromeH = Math.Max(80, Height - canvasSize.Height);
+
+        var workArea = Screen.FromControl(this).WorkingArea;
+        int maxCanvasW = Math.Max(280, workArea.Width - chromeW - 24);
+        int maxCanvasH = Math.Max(320, workArea.Height - chromeH - 24);
+
+        bool landscape = phone.Width >= phone.Height;
+        double ratio = (double)phone.Width / phone.Height;
+
+        int targetCanvasW;
+        int targetCanvasH;
+        if (landscape)
+        {
+            targetCanvasW = Math.Min(maxCanvasW, Math.Max(760, (int)(workArea.Width * 0.68)));
+            targetCanvasH = (int)Math.Round(targetCanvasW / ratio);
+            if (targetCanvasH > maxCanvasH)
+            {
+                targetCanvasH = maxCanvasH;
+                targetCanvasW = (int)Math.Round(targetCanvasH * ratio);
+            }
+        }
+        else
+        {
+            targetCanvasH = Math.Min(maxCanvasH, Math.Max(560, (int)(workArea.Height * 0.76)));
+            targetCanvasW = (int)Math.Round(targetCanvasH * ratio);
+            if (targetCanvasW > maxCanvasW)
+            {
+                targetCanvasW = maxCanvasW;
+                targetCanvasH = (int)Math.Round(targetCanvasW / ratio);
             }
         }
 
-        _inboxNav.Selected = pageIndex == 0;
-        _workbenchNav.Selected = showWorkbench;
-        _toolsNav.Selected = pageIndex == 2;
-        _inboxNav.Invalidate();
-        _workbenchNav.Invalidate();
-        _toolsNav.Invalidate();
+        int newWidth = Math.Max(MinimumSize.Width, targetCanvasW + chromeW);
+        int newHeight = Math.Max(MinimumSize.Height, targetCanvasH + chromeH);
+
+        int centerX = Left + Width / 2;
+        int centerY = Top + Height / 2;
+        int newLeft = Left < -10000
+            ? Left
+            : Math.Clamp(centerX - newWidth / 2, workArea.Left, Math.Max(workArea.Left, workArea.Right - newWidth));
+        int newTop = Top < -10000
+            ? Top
+            : Math.Clamp(centerY - newHeight / 2, workArea.Top, Math.Max(workArea.Top, workArea.Bottom - newHeight));
+
+        _workbench.Controller.FitViewport();
+        Bounds = new Rectangle(newLeft, newTop, newWidth, newHeight);
+        _workbench.QueueFitLive();
     }
 
-    public async Task<List<string>> PrepareExitAsync()
+    public async Task<List<string>> PrepareExitAsync(CancellationToken ct = default)
     {
-        if (_workbenchView != null)
+        _workbench.PrepareImmediateHideForExit();
+        try
         {
-            await _workbenchView.ShutdownAsync();
+            await _workbench.ShutdownAsync().WaitAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
         }
 
-        return await _monitor.StopAndRestoreAsync();
-    }
-
-    internal void PreviewMessages(IEnumerable<PhoneMessage> sample)
-    {
-        _messageBrowser.UpdateMessages(sample);
-        _statusLabel.Text = "预览 · USB 测试设备 · 已同步";
-        UpdateScreenIndicator("物理屏幕：已关闭 · 系统唤醒");
+        return await _monitor.StopAndRestoreAsync(ct);
     }
 
     internal void PreviewWorkbench(bool editing = false)
     {
-        SwitchPage(1);
-        _workbenchView?.SetupPreviewFrame(editing);
+        _workbench.SetupPreviewFrame(editing);
+        UpdateScreenIndicator("物理屏幕：已关闭 · 系统唤醒");
     }
 
-    internal void PreviewTools()
+    internal SecondaryFeatureForm PreviewMessages(IEnumerable<PhoneMessage> sample)
     {
-        SwitchPage(2);
-        _deviceToolsPage.PopulatePreview();
+        var list = sample.ToList();
+        _messageBrowser.UpdateMessages(list);
+        UpdateInboxBadge(list.Count);
+        _statusLabel.Text = "预览 · USB 测试设备 · 已同步";
+        UpdateScreenIndicator("物理屏幕：已关闭 · 系统唤醒");
+        return _messagesWindow;
     }
 
-    internal void PreviewRecoveryNotice()
+    internal SecondaryFeatureForm PreviewTools()
+    {
+        _deviceToolsPage.PopulatePreview();
+        return _deviceToolsWindow;
+    }
+
+    internal SecondaryFeatureForm PreviewRecoveryNotice()
     {
         ShowRecoveryNotice("已隔离未写完的消息，后续消息可正常保存。残片位于保存目录。");
+        return _messagesWindow;
     }
 
     protected override void WndProc(ref Message m)
     {
-        if (_windowDrag.HandleMessage(ref m))
+        if (m.Msg == NativeMethods.WmInput)
+        {
+            _workbench.RawInput.ProcessMessage(ref m);
+        }
+        else if (m.Msg == NativeMethods.WmActivate && ((int)m.WParam & 0xFFFF) == NativeMethods.WaInactive)
+        {
+            // Ignore internal focus transfer to our own owned MappingOverlayForm so Play mode never auto-cancels!
+            IntPtr activatedHwnd = m.LParam;
+            IntPtr overlayHwnd = _workbench.OverlayHandle;
+            bool stillInsideEmulator = activatedHwnd != IntPtr.Zero &&
+                                       (activatedHwnd == Handle || (overlayHwnd != IntPtr.Zero && activatedHwnd == overlayHwnd));
+            if (!stillInsideEmulator)
+            {
+                _workbench.ForceReleaseOnDeactivate();
+            }
+        }
+
+        if (!_fullScreen && _windowDrag.HandleMessage(ref m))
         {
             return;
         }
@@ -360,56 +716,44 @@ internal sealed class MainForm : Form
         base.WndProc(ref m);
         if (m.Msg == NativeMethods.WmWindowPosChanged)
         {
-            _workbenchView?.QueueFitLive();
+            _workbench.QueueFitLive();
         }
     }
 
     private Panel BuildMessagesPage(Func<int, int> scale)
     {
-        var content = new Panel { Dock = DockStyle.Fill, Padding = new Padding(scale(20), scale(16), scale(20), scale(14)) };
+        var content = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = ThemePalette.Background,
+            Padding = new Padding(scale(20), scale(14), scale(20), scale(14))
+        };
 
-        // Single clean header row: title on left, quick actions on right
-        var headerRow = new TableLayoutPanel
+        var headerFlow = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 2,
-            RowCount = 1,
-            Padding = new Padding(0, 0, 0, scale(10)),
+            WrapContents = true,
+            Padding = new Padding(0, 0, 0, scale(8)),
             Margin = Padding.Empty
         };
-        headerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        headerRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-        var titleStack = new FlowLayoutPanel
+        headerFlow.Controls.Add(new Label
         {
-            Dock = DockStyle.Fill,
+            Text = "消息同步",
             AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.TopDown,
-            WrapContents = false,
-            Margin = Padding.Empty,
-            Padding = Padding.Empty
-        };
-        titleStack.Controls.Add(new Label { Text = "消息", AutoSize = true, Font = Typography.PageTitle, Margin = Padding.Empty });
-        titleStack.Controls.Add(new Label
+            Font = Typography.ToolbarTitle,
+            Margin = new Padding(0, scale(2), scale(10), scale(4))
+        });
+        headerFlow.Controls.Add(new Label
         {
-            Text = "手机短信与通知，汇集于此",
+            Text = "手机短信与通知实时备份（Data 目录持久化）",
             AutoSize = true,
             Font = Typography.Small,
             ForeColor = ThemePalette.Muted,
-            Margin = new Padding(1, 2, 0, 0)
+            Margin = new Padding(0, scale(8), scale(16), scale(4))
         });
-
-        var actionsBar = new FlowLayoutPanel
-        {
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            WrapContents = false,
-            Padding = new Padding(0, scale(4), 0, 0),
-            Margin = Padding.Empty
-        };
 
         var syncButton = ModernButton.Create("同步短信", primary: true, compact: true);
         syncButton.Click += (_, _) => _monitor.RequestFullSmsResync();
@@ -425,7 +769,7 @@ internal sealed class MainForm : Form
             catch (Exception e)
             {
                 MessageBox.Show(
-                    this,
+                    _messagesWindow.Visible ? _messagesWindow : this,
                     $"保存目录：{_paths.DataDirectory}\r\n{e.Message}",
                     "无法打开保存目录",
                     MessageBoxButtons.OK,
@@ -433,15 +777,12 @@ internal sealed class MainForm : Form
             }
         };
 
-        var hideButton = ModernButton.Create("托盘", compact: true);
-        hideButton.Margin = Padding.Empty;
-        hideButton.Click += (_, _) => Hide();
-        actionsBar.Controls.AddRange([syncButton, openDirButton, hideButton]);
+        var closeSubBtn = ModernButton.Create("收起窗口", compact: true);
+        closeSubBtn.Margin = Padding.Empty;
+        closeSubBtn.Click += (_, _) => _messagesWindow.Hide();
 
-        headerRow.Controls.Add(titleStack, 0, 0);
-        headerRow.Controls.Add(actionsBar, 1, 0);
+        headerFlow.Controls.AddRange([syncButton, openDirButton, closeSubBtn]);
 
-        // Sleek rounded physical screen control pill bar (natively wraps & auto-grows height)
         var screenCard = new RoundedFlowPanel
         {
             Dock = DockStyle.Top,
@@ -460,21 +801,69 @@ internal sealed class MainForm : Form
         _panelOffButton.Click += (_, _) => UiAsyncHelper.RunSafe(this, () => SetPanelAsync(on: false));
         _panelOnButton.Click += (_, _) => UiAsyncHelper.RunSafe(this, () => SetPanelAsync(on: true));
         _autoScreenOffCheck.CheckedChanged += (_, _) => _monitor.AutoScreenOffEnabled = _autoScreenOffCheck.Checked;
-        _screenStateLabel.TextChanged += (_, _) => _workbenchView?.UpdatePhysicalScreenText(_screenStateLabel.Text);
+        _screenStateLabel.TextChanged += (_, _) => _workbench.UpdatePhysicalScreenText(_screenStateLabel.Text);
         screenCard.Controls.AddRange([_screenDot, _screenStateLabel, _panelOffButton, _panelOnButton, _autoScreenOffCheck]);
 
         var spacer = new Panel { Dock = DockStyle.Top, Height = scale(6), BackColor = ThemePalette.Background };
         _recoveryBanner.Controls.Add(_recoveryNotice);
 
-        // Reverse DockStyle.Top z-order: headerRow -> screenCard -> spacer -> statusLabel -> recoveryBanner -> messageBrowser (Fill)
         content.Controls.Add(_messageBrowser);
         content.Controls.Add(_recoveryBanner);
         content.Controls.Add(_statusLabel);
         content.Controls.Add(spacer);
         content.Controls.Add(screenCard);
-        content.Controls.Add(headerRow);
+        content.Controls.Add(headerFlow);
 
         return content;
+    }
+
+    private void UpdateWindowTitle()
+    {
+        Text = _workbench.Controller.Mode switch
+        {
+            WorkbenchMode.Play => "BluePhoneNotify · 手机模拟器 [游玩捕获中 · F8/Esc 释放]",
+            WorkbenchMode.Edit => "BluePhoneNotify · 手机模拟器 [键位编辑]",
+            _ => "BluePhoneNotify · 手机模拟器"
+        };
+    }
+
+    private void RefreshTopStatusPill()
+    {
+        if (_workbench.Controller.Mode == WorkbenchMode.Play)
+        {
+            _topStatusPill.SetBadge("游玩捕获中", ThemePalette.Success, ThemePalette.SuccessSoft, ThemePalette.Success);
+            return;
+        }
+
+        if (_workbench.Controller.Mode == WorkbenchMode.Edit)
+        {
+            _topStatusPill.SetBadge("键位编辑中", ThemePalette.AccentHover, ThemePalette.AccentSoft, ThemePalette.Accent);
+            return;
+        }
+
+        string text = _screenStateLabel.Text;
+        if (text.Contains("已关闭", StringComparison.Ordinal))
+        {
+            _topStatusPill.SetBadge("已息屏", ThemePalette.Accent, ThemePalette.AccentSoft, Color.FromArgb(65, 95, 155));
+        }
+        else if (text.Contains("亮屏", StringComparison.Ordinal) || _workbench.Controller.IsStreaming)
+        {
+            _topStatusPill.SetBadge("手机已连接", ThemePalette.Success, ThemePalette.Surface, ThemePalette.BorderSubtle);
+        }
+        else if (text.Contains("失败", StringComparison.Ordinal))
+        {
+            _topStatusPill.SetBadge("屏幕异常", ThemePalette.Warning, ThemePalette.WarningSurface, ThemePalette.WarningBorder);
+        }
+        else
+        {
+            _topStatusPill.SetBadge("待连接", ThemePalette.Muted, ThemePalette.Surface, ThemePalette.BorderSubtle);
+        }
+    }
+
+    private void UpdateInboxBadge(int totalCount)
+    {
+        _inboxPopupButton.Text = totalCount > 0 ? $"✉ 消息同步 ({totalCount}) ↗" : "✉ 消息同步 ↗";
+        _inboxPopupButton.Invalidate();
     }
 
     private void WireMonitorEvents()
@@ -485,6 +874,7 @@ internal sealed class MainForm : Form
         _monitor.MessagesReceived += (messages, isLive) => UiAsyncHelper.MarshalToUi(this, () =>
         {
             _messageBrowser.UpdateMessages(messages);
+            UpdateInboxBadge(messages.Count);
             if (isLive && messages.Count > 0 && !_previewMode)
             {
                 var latest = messages[^1];
@@ -504,22 +894,39 @@ internal sealed class MainForm : Form
         UpdateScreenIndicator(state.DisplayText);
         _panelOffButton.Enabled = state.ControlsEnabled;
         _panelOnButton.Enabled = state.ControlsEnabled;
-        if (_workbenchView != null)
+        ConfigureWorkbenchScreenDelegates(_workbench);
+
+        string? serial = _monitor.SingleConnectedSerial;
+        if (serial == null)
         {
-            ConfigureWorkbenchScreenDelegates(_workbenchView);
+            _lastAutoConnectSerial = null;
+        }
+        else if (!_previewMode &&
+                 Visible &&
+                 WindowState != FormWindowState.Minimized &&
+                 !_workbench.Controller.IsStreaming &&
+                 !_workbench.Controller.IsBusy &&
+                 !string.Equals(_lastAutoConnectSerial, serial, StringComparison.Ordinal))
+        {
+            _lastAutoConnectSerial = serial;
+            StartEmulatorAutoConnect();
         }
     }
 
     private void UpdateScreenIndicator(string text)
     {
         _screenStateLabel.Text = text;
-        _screenDot.ForeColor = text.Contains("亮屏")
+        Color dotColor = text.Contains("亮屏", StringComparison.Ordinal)
             ? ThemePalette.Success
-            : text.Contains("已关闭")
+            : text.Contains("已关闭", StringComparison.Ordinal)
                 ? ThemePalette.Accent
-                : text.Contains("失败")
+                : text.Contains("失败", StringComparison.Ordinal)
                     ? ThemePalette.Warning
                     : ThemePalette.Muted;
+
+        _screenDot.ForeColor = dotColor;
+        _workbench.UpdatePhysicalScreenText(text);
+        RefreshTopStatusPill();
     }
 
     private void ConfigureWorkbenchScreenDelegates(WorkbenchView view)
@@ -547,7 +954,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception e)
         {
-            MessageBox.Show(this, e.Message, "屏幕控制失败");
+            MessageBox.Show(_messagesWindow.Visible ? _messagesWindow : this, e.Message, "屏幕控制失败");
         }
         finally
         {
@@ -560,16 +967,50 @@ internal sealed class MainForm : Form
         }
     }
 
+    private void StartEmulatorAutoConnect()
+    {
+        UiAsyncHelper.RunSafe(this, async () =>
+        {
+            await _workbench.EnsureSessionAsync();
+            if (!IsDisposed && !_fullScreen && _workbench.Controller.Settings.AutoSnapAspectRatio)
+            {
+                SnapToPhoneAspectRatio(userInitiated: false);
+            }
+        });
+    }
+
     private void OnMainFormShown(object? sender, EventArgs e)
     {
         if (_previewMode)
         {
             _statusLabel.Text = "界面测试模式 · 模拟消息，不读取手机或保存数据";
-            _messageBrowser.UpdateMessages(CreateUiTestMessages());
+            var synthetic = CreateUiTestMessages().ToList();
+            _messageBrowser.UpdateMessages(synthetic);
+            UpdateInboxBadge(synthetic.Count);
+            _deviceToolsPage.PopulatePreview();
+            _workbench.SetupPreviewFrame(editing: false);
+            UpdateScreenIndicator("物理屏幕：已关闭 · 系统唤醒");
             return;
         }
 
         _monitor.Start();
+        StartEmulatorAutoConnect();
+    }
+
+    private void HideToTray()
+    {
+        _workbench.SuspendPage();
+        if (_messagesWindow.Visible)
+        {
+            _messagesWindow.Hide();
+        }
+
+        if (_deviceToolsWindow.Visible)
+        {
+            _deviceToolsWindow.Hide();
+        }
+
+        Hide();
     }
 
     private void OnMainFormClosing(object? sender, FormClosingEventArgs e)
@@ -579,11 +1020,21 @@ internal sealed class MainForm : Form
             return;
         }
 
-        if (!_exiting)
+        if (_deviceToolsPage.IsBusy && e.CloseReason == CloseReason.UserClosing && !_forceExitConfirmed)
         {
-            e.Cancel = true;
-            Hide();
-            return;
+            var answer = MessageBox.Show(
+                this,
+                "当前正在传输手机文件，确定中止传输并退出程序吗？",
+                "正在传输文件",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (answer != DialogResult.Yes)
+            {
+                e.Cancel = true;
+                return;
+            }
+
+            _forceExitConfirmed = true;
         }
 
         e.Cancel = true;
@@ -592,72 +1043,73 @@ internal sealed class MainForm : Form
             return;
         }
 
-        if (_deviceToolsPage.IsBusy)
-        {
-            _exiting = false;
-            MessageBox.Show(this, "请等待当前传输完成，或先取消传输。", "正在传输");
-            return;
-        }
-
-        if (_deviceToolsPage.IsRecording)
-        {
-            if (_finishingRecording)
-            {
-                return;
-            }
-
-            _finishingRecording = true;
-            UiAsyncHelper.RunSafe(this, async () =>
-            {
-                try
-                {
-                    await _deviceToolsPage.FinishRecordingAsync();
-                }
-                finally
-                {
-                    _finishingRecording = false;
-                }
-
-                if (!IsDisposed && !_deviceToolsPage.IsRecording)
-                {
-                    Close();
-                }
-            });
-            return;
-        }
-
         _finishingExit = true;
-        Enabled = false;
+
+        // Immediately clear DWM overlay, auto-save dirty keymap, and hide all sub-windows & main window with zero ghosting!
+        _workbench.PrepareImmediateHideForExit();
+        _messagesWindow.AllowDestroy = true;
+        _deviceToolsWindow.AllowDestroy = true;
+        if (_messagesWindow.Visible)
+        {
+            _messagesWindow.Hide();
+        }
+
+        if (_deviceToolsWindow.Visible)
+        {
+            _deviceToolsWindow.Hide();
+        }
+
+        _trayIcon.Visible = false;
+        if (Visible)
+        {
+            Hide();
+        }
+
         UiAsyncHelper.RunSafe(this, async () =>
         {
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2500));
             try
             {
-                var failures = await PrepareExitAsync();
-                if (!IsDisposed && failures.Count > 0)
+                if (_deviceToolsPage.IsRecording)
                 {
-                    MessageBox.Show(
-                        this,
-                        "屏幕尚未恢复：\r\n" + string.Join("\r\n", failures) +
-                        "\r\n恢复记录已保留；重新启动本工具并连接手机后会自动重试。",
-                        "屏幕恢复未完成");
+                    await _deviceToolsPage.FinishRecordingAsync().WaitAsync(cts.Token);
                 }
 
+                if (_workbench.IsDockRecording)
+                {
+                    await _workbench.FinishDockRecordingIfActiveAsync().WaitAsync(cts.Token);
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                await PrepareExitAsync(cts.Token);
+            }
+            catch
+            {
+            }
+            finally
+            {
                 _exitReady = true;
-                _trayIcon.Visible = false;
-                _trayIcon.Dispose();
+                if (!_messagesWindow.IsDisposed)
+                {
+                    _messagesWindow.Close();
+                }
+
+                if (!_deviceToolsWindow.IsDisposed)
+                {
+                    _deviceToolsWindow.Close();
+                }
+
                 if (!IsDisposed)
                 {
                     Close();
                 }
-            }
-            catch (Exception error)
-            {
-                _finishingExit = false;
-                if (!IsDisposed)
-                {
-                    Enabled = true;
-                    MessageBox.Show(this, error.Message, "退出恢复失败，请重新尝试退出");
-                }
+
+                System.Windows.Forms.Application.ExitThread();
             }
         });
     }
@@ -677,6 +1129,7 @@ internal sealed class MainForm : Form
         }
 
         Activate();
+        _workbench.FitLiveVideo();
     }
 
     private static IEnumerable<PhoneMessage> CreateUiTestMessages() =>
@@ -696,6 +1149,18 @@ internal sealed class MainForm : Form
         if (disposing)
         {
             _wakeRegistration?.Unregister(null);
+            if (!_messagesWindow.IsDisposed)
+            {
+                _messagesWindow.AllowDestroy = true;
+                _messagesWindow.Dispose();
+            }
+
+            if (!_deviceToolsWindow.IsDisposed)
+            {
+                _deviceToolsWindow.AllowDestroy = true;
+                _deviceToolsWindow.Dispose();
+            }
+
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
             _trayMenu.Dispose();

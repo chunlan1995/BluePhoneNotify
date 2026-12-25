@@ -21,36 +21,44 @@ internal static class Program
         if (uiTest)
         {
             ApplicationConfiguration.Initialize();
-            using var previewApp = BuildApplication(new AppPaths(), previewMode: true);
-            System.Windows.Forms.Application.Run(previewApp.MainForm);
+            using (var previewApp = BuildApplication(new AppPaths(), previewMode: true))
+            {
+                System.Windows.Forms.Application.Run(previewApp.MainForm);
+            }
+
+            Environment.Exit(0);
             return;
         }
 
-        using var mutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool isFirstInstance);
-        if (!isFirstInstance)
+        using (var mutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool isFirstInstance))
         {
-            TrySignalExistingInstance();
-            return;
+            if (!isFirstInstance)
+            {
+                TrySignalExistingInstance();
+                return;
+            }
+
+            using var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowWindowEventName);
+            ApplicationConfiguration.Initialize();
+
+            try
+            {
+                var paths = new AppPaths();
+                paths.MigrateLegacyDataIfPresent();
+
+                var extractor = new BundledToolsExtractor(paths);
+                extractor.EnsureAdb();
+
+                using var app = BuildApplication(paths, previewMode: false, extractor: extractor, showWindowEvent: showEvent);
+                System.Windows.Forms.Application.Run(app.MainForm);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "手机模拟器与消息同步启动失败");
+            }
         }
 
-        using var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowWindowEventName);
-        ApplicationConfiguration.Initialize();
-
-        try
-        {
-            var paths = new AppPaths();
-            paths.MigrateLegacyDataIfPresent();
-
-            var extractor = new BundledToolsExtractor(paths);
-            extractor.EnsureAdb();
-
-            using var app = BuildApplication(paths, previewMode: false, extractor: extractor, showWindowEvent: showEvent);
-            System.Windows.Forms.Application.Run(app.MainForm);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(ex.Message, "手机消息同步启动失败");
-        }
+        Environment.Exit(0);
     }
 
     internal static AppHost BuildApplication(
@@ -72,6 +80,7 @@ internal static class Program
         var smsExporter = new SmsTextExporter(paths);
         var screenJournal = new ScreenJournalStore(paths.ScreenJournalPath);
         var profileStore = new GameProfileStore(paths.DataDirectory);
+        var emulatorSettingsStore = new EmulatorSettingsStore(paths.EmulatorSettingsPath);
 
         var screenService = new PhysicalScreenService(adb, channelHub, screenJournal);
         var messageSync = new MessageSyncService(adb, messageStore, smsExporter);
@@ -80,7 +89,15 @@ internal static class Program
 
         WorkbenchView CreateWorkbench()
         {
-            var controller = new WorkbenchController(adb, videoFactory, channelHub, profileStore, paths, previewMode);
+            var controller = new WorkbenchController(
+                adb,
+                videoFactory,
+                channelHub,
+                profileStore,
+                paths,
+                previewMode,
+                emulatorSettingsStore,
+                deviceTools);
             return new WorkbenchView(controller);
         }
 
@@ -142,9 +159,23 @@ internal sealed class AppHost : IDisposable
 
     public void Dispose()
     {
-        MainForm.Dispose();
-        Monitor.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        ChannelHub.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        MessageStore.Dispose();
+        try { MainForm.Dispose(); } catch { }
+
+        // Dispose async services on a background threadpool task with a hard 2s bound so the STA UI thread never deadlocks!
+        try
+        {
+            Task.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                try { await Monitor.StopAndRestoreAsync(cts.Token).ConfigureAwait(false); } catch { }
+                try { await Monitor.DisposeAsync().ConfigureAwait(false); } catch { }
+                try { await ChannelHub.DisposeAsync().ConfigureAwait(false); } catch { }
+            }).Wait(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
+        }
+
+        try { MessageStore.Dispose(); } catch { }
     }
 }

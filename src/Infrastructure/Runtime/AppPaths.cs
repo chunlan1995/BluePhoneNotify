@@ -5,6 +5,7 @@ internal sealed class AppPaths
     public string DataDirectory { get; }
     public string MessagesHistoryPath => Path.Combine(DataDirectory, "messages.jsonl");
     public string ScreenJournalPath => Path.Combine(DataDirectory, "screen-restore.json");
+    public string EmulatorSettingsPath => Path.Combine(DataDirectory, "emulator-settings.json");
     public string PlatformToolsDirectory => Path.Combine(DataDirectory, "platform-tools");
     public string AdbExecutablePath => Path.Combine(PlatformToolsDirectory, "adb.exe");
     public string ScrcpyDirectory => Path.Combine(DataDirectory, "scrcpy-5.0.1");

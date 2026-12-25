@@ -8,6 +8,8 @@ internal enum ButtonStyleKind
 {
     Standard,
     Primary,
+    Success,
+    DangerSoft,
     Navigation,
     Subtle
 }
@@ -45,6 +47,7 @@ internal sealed class ModernButton : Button
         Padding = new Padding(12, 6, 12, 6);
         Margin = new Padding(0, 0, 6, 0);
         MinimumSize = new Size(0, 32);
+        SetStyle(ControlStyles.StandardDoubleClick, false);
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
     }
 
@@ -85,11 +88,12 @@ internal sealed class ModernButton : Button
             return Size;
         }
 
-        var text = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        var fontToUse = StyleKind is ButtonStyleKind.Primary or ButtonStyleKind.Success ? Typography.SmallBold : Font;
+        var text = TextRenderer.MeasureText(Text, fontToUse, Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
         float scale = DeviceDpi / 96f;
         int minH = (int)Math.Round((Compact ? 28 : 32) * scale);
         return new Size(
-            Math.Max(MinimumSize.Width, text.Width + Padding.Horizontal + 6),
+            Math.Max(MinimumSize.Width, text.Width + Padding.Horizontal + 4),
             Math.Max(minH, text.Height + Padding.Vertical + 4));
     }
 
@@ -125,13 +129,13 @@ internal sealed class ModernButton : Button
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        Color backdrop = Parent is DarkNumericInput ? ThemePalette.Surface : (Parent?.BackColor ?? ThemePalette.Background);
+        Color backdrop = Parent is DarkNumericInput ? ThemePalette.Sidebar : (Parent?.BackColor ?? ThemePalette.Background);
         g.Clear(backdrop);
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
         float scale = DeviceDpi / 96f;
-        float radius = (Compact ? 6f : 7.5f) * scale;
-        var rect = new RectangleF(0.75f, 0.75f, Width - 1.75f, Height - 1.75f);
+        float radius = (Compact ? 6.5f : 8f) * scale;
+        var rect = new RectangleF(0.75f, 0.75f, Math.Max(2f, Width - 1.75f), Math.Max(2f, Height - 1.75f));
 
         if (StyleKind == ButtonStyleKind.Navigation)
         {
@@ -139,59 +143,113 @@ internal sealed class ModernButton : Button
             return;
         }
 
-        bool accentStyle = StyleKind == ButtonStyleKind.Primary;
-        Color fill;
-        Color border;
+        using var path = ThemeApplier.CreateRoundedRect(rect, radius);
         Color textColor;
+        Font renderFont = Font;
 
         if (!Enabled)
         {
-            fill = ThemePalette.Surface;
-            border = ThemePalette.Divider;
+            using var fill = new SolidBrush(ThemePalette.Surface);
+            using var pen = new Pen(ThemePalette.Divider, 1f);
+            g.FillPath(fill, path);
+            g.DrawPath(pen, path);
             textColor = ThemePalette.Muted;
         }
-        else if (accentStyle)
+        else if (StyleKind == ButtonStyleKind.Primary)
         {
-            fill = _pressed ? ThemePalette.AccentPressed : _hover ? ThemePalette.AccentHover : ThemePalette.Accent;
-            border = fill;
+            renderFont = Compact ? Typography.SmallBold : Typography.BodyBold;
+            Color topCol = _pressed ? ThemePalette.AccentPressed : _hover ? ThemePalette.AccentHover : ThemePalette.Accent;
+            Color botCol = _pressed ? ThemePalette.AccentPressed : _hover ? ThemePalette.Accent : ThemePalette.AccentGradientBottom;
+            using var grad = new LinearGradientBrush(rect, topCol, botCol, LinearGradientMode.Vertical);
+            g.FillPath(grad, path);
+
+            using var borderPen = new Pen(_hover ? ThemePalette.AccentGlow : topCol, 1f);
+            g.DrawPath(borderPen, path);
+
+            if (!_pressed && Height > 16)
+            {
+                using var specPen = new Pen(Color.FromArgb(52, 255, 255, 255), 1f);
+                g.DrawLine(specPen, rect.X + radius * 0.75f, rect.Y + 1f, rect.Right - radius * 0.75f, rect.Y + 1f);
+            }
+
             textColor = Color.White;
+        }
+        else if (StyleKind == ButtonStyleKind.Success)
+        {
+            renderFont = Compact ? Typography.SmallBold : Typography.BodyBold;
+            Color topCol = _pressed ? Color.FromArgb(16, 155, 110) : _hover ? Color.FromArgb(56, 224, 164) : Color.FromArgb(34, 197, 138);
+            Color botCol = _pressed ? Color.FromArgb(14, 132, 94) : Color.FromArgb(20, 164, 115);
+            using var grad = new LinearGradientBrush(rect, topCol, botCol, LinearGradientMode.Vertical);
+            g.FillPath(grad, path);
+            using var borderPen = new Pen(Color.FromArgb(120, 236, 253, 245), 1f);
+            g.DrawPath(borderPen, path);
+            textColor = Color.White;
+        }
+        else if (StyleKind == ButtonStyleKind.DangerSoft)
+        {
+            Color fillCol = _pressed ? Color.FromArgb(88, 34, 42) : _hover ? ThemePalette.DangerSoft : ThemePalette.SurfaceElevated;
+            Color borderCol = _hover || _pressed ? ThemePalette.Danger : ThemePalette.Border;
+            using var fill = new SolidBrush(fillCol);
+            using var pen = new Pen(borderCol, 1f);
+            g.FillPath(fill, path);
+            g.DrawPath(pen, path);
+            textColor = _hover || _pressed ? Color.FromArgb(254, 202, 202) : ThemePalette.Danger;
         }
         else if (Selected)
         {
-            fill = _pressed ? ThemePalette.Pressed : ThemePalette.AccentSoft;
-            border = ThemePalette.Accent;
-            textColor = ThemePalette.Text;
+            Color fillCol = _pressed ? ThemePalette.Pressed : _hover ? Color.FromArgb(38, 58, 96) : ThemePalette.AccentSoft;
+            using var fill = new SolidBrush(fillCol);
+            using var pen = new Pen(ThemePalette.Accent, 1.15f);
+            g.FillPath(fill, path);
+            g.DrawPath(pen, path);
+            textColor = Color.White;
         }
         else if (StyleKind == ButtonStyleKind.Subtle)
         {
-            fill = _pressed ? ThemePalette.Pressed : _hover ? ThemePalette.SurfaceElevated : Color.Transparent;
-            border = _hover ? ThemePalette.Border : Color.Transparent;
+            Color fillCol = _pressed ? ThemePalette.Pressed : _hover ? ThemePalette.SurfaceElevated : Color.Transparent;
+            Color borderCol = _hover ? ThemePalette.Border : Color.Transparent;
+            if (fillCol != Color.Transparent)
+            {
+                using var fill = new SolidBrush(fillCol);
+                g.FillPath(fill, path);
+            }
+
+            if (borderCol != Color.Transparent)
+            {
+                using var pen = new Pen(borderCol, 1f);
+                g.DrawPath(pen, path);
+            }
+
             textColor = _hover ? ThemePalette.Text : ThemePalette.TextSecondary;
         }
         else
         {
-            fill = _pressed ? ThemePalette.Pressed : _hover ? ThemePalette.Hover : ThemePalette.Surface;
-            border = _hover ? ThemePalette.Accent : ThemePalette.Border;
-            textColor = ThemePalette.Text;
-        }
+            Color topCol = _pressed ? ThemePalette.Pressed : _hover ? ThemePalette.Hover : ThemePalette.SurfaceElevated;
+            Color botCol = _pressed ? ThemePalette.Pressed : _hover ? ThemePalette.SurfaceElevated : ThemePalette.Surface;
+            using var grad = new LinearGradientBrush(rect, topCol, botCol, LinearGradientMode.Vertical);
+            g.FillPath(grad, path);
 
-        using var path = ThemeApplier.CreateRoundedRect(rect, radius);
-        if (fill != Color.Transparent)
-        {
-            using var brush = new SolidBrush(fill);
-            g.FillPath(brush, path);
-        }
-
-        if (border != Color.Transparent)
-        {
-            using var pen = new Pen(Focused && ShowFocusCues ? ThemePalette.Accent : border, 1f);
+            Color borderCol = Focused && ShowFocusCues
+                ? ThemePalette.Accent
+                : _hover
+                    ? Color.FromArgb(82, 108, 158)
+                    : ThemePalette.Border;
+            using var pen = new Pen(borderCol, 1f);
             g.DrawPath(pen, path);
+
+            if (!_pressed && Height > 18)
+            {
+                using var specPen = new Pen(Color.FromArgb(20, 255, 255, 255), 1f);
+                g.DrawLine(specPen, rect.X + radius * 0.75f, rect.Y + 1f, rect.Right - radius * 0.75f, rect.Y + 1f);
+            }
+
+            textColor = ThemePalette.Text;
         }
 
         TextRenderer.DrawText(
             g,
             Text,
-            Font,
+            renderFont,
             ClientRectangle,
             textColor,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
@@ -204,7 +262,7 @@ internal sealed class ModernButton : Button
             : _pressed
                 ? ThemePalette.Surface
                 : _hover
-                    ? Color.FromArgb(31, 33, 40)
+                    ? Color.FromArgb(28, 32, 42)
                     : Color.Transparent;
 
         using var path = ThemeApplier.CreateRoundedRect(rect, radius);
@@ -235,6 +293,171 @@ internal sealed class ModernButton : Button
     }
 }
 
+/// <summary>
+/// Custom dark-themed CheckBox replacing Win32's bright legacy white/gray tick square with a rounded sapphire toggle box.
+/// </summary>
+internal sealed class ModernCheckBox : CheckBox
+{
+    private bool _hover;
+
+    public ModernCheckBox()
+    {
+        AutoSize = true;
+        Cursor = Cursors.Hand;
+        ForeColor = ThemePalette.TextSecondary;
+        BackColor = Color.Transparent;
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+    }
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        float scale = DeviceDpi / 96f;
+        int box = (int)Math.Round(16 * scale);
+        int gap = (int)Math.Round(7 * scale);
+        var textSz = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        return new Size(box + gap + textSz.Width + 4, Math.Max(box + 4, textSz.Height + 4));
+    }
+
+    protected override void OnMouseEnter(EventArgs e)
+    {
+        _hover = true;
+        Invalidate();
+        base.OnMouseEnter(e);
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        _hover = false;
+        Invalidate();
+        base.OnMouseLeave(e);
+    }
+
+    protected override void OnCheckedChanged(EventArgs e)
+    {
+        Invalidate();
+        base.OnCheckedChanged(e);
+    }
+
+    protected override void OnPaint(PaintEventArgs pevent)
+    {
+        var g = pevent.Graphics;
+        g.Clear(Parent?.BackColor ?? ThemePalette.Surface);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+
+        float scale = DeviceDpi / 96f;
+        float boxSize = 15.5f * scale;
+        float boxY = (Height - boxSize) / 2f;
+        var boxRect = new RectangleF(1f, boxY, boxSize, boxSize);
+
+        using var boxPath = ThemeApplier.CreateRoundedRect(boxRect, 4f * scale);
+        if (Checked)
+        {
+            using var grad = new LinearGradientBrush(boxRect, ThemePalette.AccentHover, ThemePalette.AccentGradientBottom, LinearGradientMode.Vertical);
+            g.FillPath(grad, boxPath);
+            using var pen = new Pen(ThemePalette.AccentGlow, 1f);
+            g.DrawPath(pen, boxPath);
+
+            using var checkPen = new Pen(Color.White, Math.Max(1.6f, 1.7f * scale))
+            {
+                StartCap = LineCap.Round,
+                EndCap = LineCap.Round,
+                LineJoin = LineJoin.Round
+            };
+            g.DrawLines(checkPen, [
+                new PointF(boxRect.X + boxSize * 0.24f, boxRect.Y + boxSize * 0.52f),
+                new PointF(boxRect.X + boxSize * 0.44f, boxRect.Y + boxSize * 0.72f),
+                new PointF(boxRect.X + boxSize * 0.78f, boxRect.Y + boxSize * 0.28f)
+            ]);
+        }
+        else
+        {
+            using var fill = new SolidBrush(_hover ? ThemePalette.SurfaceElevated : ThemePalette.Sidebar);
+            using var pen = new Pen(_hover ? ThemePalette.Accent : ThemePalette.Border, 1.1f);
+            g.FillPath(fill, boxPath);
+            g.DrawPath(pen, boxPath);
+        }
+
+        int textLeft = (int)Math.Round(boxSize + 7f * scale);
+        TextRenderer.DrawText(
+            g,
+            Text,
+            Font,
+            new Rectangle(textLeft, 0, Math.Max(4, Width - textLeft), Height),
+            !Enabled ? ThemePalette.Muted : (_hover || Checked ? ThemePalette.Text : ThemePalette.TextSecondary),
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+    }
+}
+
+/// <summary>
+/// Crisp pill status badge for connection & active mode indication in commercial dark headers.
+/// </summary>
+internal sealed class StatusPillBadge : Control
+{
+    private Color _dotColor = ThemePalette.Muted;
+    private Color _pillFill = ThemePalette.Surface;
+    private Color _pillBorder = ThemePalette.BorderSubtle;
+
+    public StatusPillBadge()
+    {
+        AutoSize = true;
+        DoubleBuffered = true;
+        Font = Typography.Caption;
+        ForeColor = ThemePalette.TextSecondary;
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+    }
+
+    public void SetBadge(string text, Color dotColor, Color? fillOverride = null, Color? borderOverride = null)
+    {
+        Text = text;
+        _dotColor = dotColor;
+        _pillFill = fillOverride ?? ThemePalette.Surface;
+        _pillBorder = borderOverride ?? ThemePalette.BorderSubtle;
+        Size = GetPreferredSize(Size.Empty);
+        Invalidate();
+    }
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        float scale = DeviceDpi / 96f;
+        var textSz = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        return new Size(
+            textSz.Width + (int)Math.Round(24 * scale),
+            Math.Max((int)Math.Round(23 * scale), textSz.Height + (int)Math.Round(6 * scale)));
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Parent?.BackColor ?? ThemePalette.Sidebar);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+
+        float scale = DeviceDpi / 96f;
+        var rect = new RectangleF(0.75f, 0.75f, Math.Max(2f, Width - 1.75f), Math.Max(2f, Height - 1.75f));
+        using var path = ThemeApplier.CreateRoundedRect(rect, rect.Height / 2f);
+        using var fill = new SolidBrush(_pillFill);
+        using var pen = new Pen(_pillBorder, 1f);
+        g.FillPath(fill, path);
+        g.DrawPath(pen, path);
+
+        float dotR = 3.2f * scale;
+        float dotCx = 10f * scale;
+        float dotCy = Height / 2f;
+        using var glowBrush = new SolidBrush(Color.FromArgb(55, _dotColor));
+        g.FillEllipse(glowBrush, dotCx - dotR * 1.7f, dotCy - dotR * 1.7f, dotR * 3.4f, dotR * 3.4f);
+        using var dotBrush = new SolidBrush(_dotColor);
+        g.FillEllipse(dotBrush, dotCx - dotR, dotCy - dotR, dotR * 2f, dotR * 2f);
+
+        int textLeft = (int)Math.Round(17 * scale);
+        TextRenderer.DrawText(
+            g,
+            Text,
+            Font,
+            new Rectangle(textLeft, 0, Math.Max(4, Width - textLeft - 4), Height),
+            ForeColor,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+    }
+}
+
 internal sealed class ModernComboBox : ComboBox
 {
     private bool _hover;
@@ -244,6 +467,7 @@ internal sealed class ModernComboBox : ComboBox
         DropDownStyle = ComboBoxStyle.DropDownList;
         FlatStyle = FlatStyle.Flat;
         DrawMode = DrawMode.OwnerDrawFixed;
+        Cursor = Cursors.Hand;
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
     }
 
@@ -270,22 +494,26 @@ internal sealed class ModernComboBox : ComboBox
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        Color backdrop = Parent is DarkNumericInput ? ThemePalette.Surface : (Parent?.BackColor ?? ThemePalette.Background);
+        Color backdrop = Parent is DarkNumericInput ? ThemePalette.Sidebar : (Parent?.BackColor ?? ThemePalette.Background);
         g.Clear(backdrop);
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
         float scale = DeviceDpi / 96f;
-        var rect = new RectangleF(0.75f, 0.75f, Width - 1.75f, Height - 1.75f);
+        var rect = new RectangleF(0.75f, 0.75f, Math.Max(2f, Width - 1.75f), Math.Max(2f, Height - 1.75f));
         using var path = ThemeApplier.CreateRoundedRect(rect, 7f * scale);
-        using var fill = new SolidBrush(_hover ? ThemePalette.Hover : ThemePalette.Surface);
+        using var fill = new LinearGradientBrush(
+            rect,
+            _hover ? ThemePalette.Hover : ThemePalette.SurfaceElevated,
+            _hover ? ThemePalette.SurfaceElevated : ThemePalette.Surface,
+            LinearGradientMode.Vertical);
         g.FillPath(fill, path);
 
-        Color borderColor = Focused ? ThemePalette.Accent : _hover ? ThemePalette.Accent : ThemePalette.Border;
+        Color borderColor = Focused ? ThemePalette.Accent : _hover ? Color.FromArgb(82, 108, 158) : ThemePalette.Border;
         using var border = new Pen(borderColor, 1f);
         g.DrawPath(border, path);
 
         int padLeft = (int)Math.Round(10 * scale);
-        int chevronReserve = (int)Math.Round(28 * scale);
+        int chevronReserve = (int)Math.Round(26 * scale);
         TextRenderer.DrawText(
             g,
             Text,
@@ -294,8 +522,8 @@ internal sealed class ModernComboBox : ComboBox
             Enabled ? ThemePalette.Text : ThemePalette.Muted,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
-        using var pen = new Pen(ThemePalette.Muted, 1.5f);
-        float cx = Width - 14f * scale;
+        using var pen = new Pen(_hover ? ThemePalette.Text : ThemePalette.Muted, 1.5f);
+        float cx = Width - 13f * scale;
         float cy = Height / 2f;
         float arm = 3.5f * scale;
         g.DrawLines(pen, [new PointF(cx - arm, cy - arm * 0.55f), new PointF(cx, cy + arm * 0.55f), new PointF(cx + arm, cy - arm * 0.55f)]);
@@ -304,16 +532,22 @@ internal sealed class ModernComboBox : ComboBox
     protected override void OnDrawItem(DrawItemEventArgs e)
     {
         bool selected = (e.State & DrawItemState.Selected) != 0;
-        using var brush = new SolidBrush(selected ? ThemePalette.Hover : ThemePalette.SurfaceElevated);
+        using var brush = new SolidBrush(selected ? ThemePalette.AccentSoft : ThemePalette.SurfaceElevated);
         e.Graphics.FillRectangle(brush, e.Bounds);
+
+        if (selected)
+        {
+            using var bar = new SolidBrush(ThemePalette.Accent);
+            e.Graphics.FillRectangle(bar, e.Bounds.X, e.Bounds.Y + 2, 3, Math.Max(4, e.Bounds.Height - 4));
+        }
 
         if (e.Index >= 0 && e.Index < Items.Count)
         {
-            var bounds = new Rectangle(e.Bounds.X + 6, e.Bounds.Y, Math.Max(1, e.Bounds.Width - 10), e.Bounds.Height);
+            var bounds = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, Math.Max(1, e.Bounds.Width - 12), e.Bounds.Height);
             TextRenderer.DrawText(
                 e.Graphics,
                 GetItemText(Items[e.Index]),
-                Font,
+                selected ? Typography.SmallBold : Font,
                 bounds,
                 ThemePalette.Text,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
@@ -330,6 +564,9 @@ internal sealed class RoundedPanel : Panel
     public Color BorderColor { get; set; } = ThemePalette.Border;
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Color TopAccentColor { get; set; } = Color.Transparent;
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public float CornerRadius { get; set; } = 9f;
 
     public RoundedPanel()
@@ -341,15 +578,26 @@ internal sealed class RoundedPanel : Panel
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        Color backdrop = Parent is DarkNumericInput ? ThemePalette.Surface : (Parent?.BackColor ?? ThemePalette.Background);
+        Color backdrop = Parent is DarkNumericInput ? ThemePalette.Sidebar : (Parent?.BackColor ?? ThemePalette.Background);
         g.Clear(backdrop);
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
         float scale = DeviceDpi / 96f;
-        var rect = new RectangleF(0.75f, 0.75f, Width - 1.75f, Height - 1.75f);
-        using var path = ThemeApplier.CreateRoundedRect(rect, CornerRadius * scale);
+        float radius = CornerRadius * scale;
+        var rect = new RectangleF(0.75f, 0.75f, Math.Max(2f, Width - 1.75f), Math.Max(2f, Height - 1.75f));
+        using var path = ThemeApplier.CreateRoundedRect(rect, radius);
         using var fill = new SolidBrush(FillColor);
         g.FillPath(fill, path);
+
+        if (TopAccentColor != Color.Transparent)
+        {
+            using var accentPen = new Pen(TopAccentColor, Math.Max(2f, 2f * scale))
+            {
+                StartCap = LineCap.Round,
+                EndCap = LineCap.Round
+            };
+            g.DrawLine(accentPen, rect.X + radius * 0.75f, rect.Y + 1f, rect.Right - radius * 0.75f, rect.Y + 1f);
+        }
 
         if (BorderColor != Color.Transparent)
         {
@@ -380,13 +628,14 @@ internal sealed class RoundedFlowPanel : FlowLayoutPanel
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        Color backdrop = Parent is DarkNumericInput ? ThemePalette.Surface : (Parent?.BackColor ?? ThemePalette.Background);
+        Color backdrop = Parent is DarkNumericInput ? ThemePalette.Sidebar : (Parent?.BackColor ?? ThemePalette.Background);
         g.Clear(backdrop);
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
         float scale = DeviceDpi / 96f;
-        var rect = new RectangleF(0.75f, 0.75f, Width - 1.75f, Height - 1.75f);
-        using var path = ThemeApplier.CreateRoundedRect(rect, CornerRadius * scale);
+        float radius = CornerRadius * scale;
+        var rect = new RectangleF(0.75f, 0.75f, Math.Max(2f, Width - 1.75f), Math.Max(2f, Height - 1.75f));
+        using var path = ThemeApplier.CreateRoundedRect(rect, radius);
         using var fill = new SolidBrush(FillColor);
         g.FillPath(fill, path);
 
@@ -403,7 +652,7 @@ internal sealed class ModernSearchBox : UserControl
     private readonly TextBox _inner = new()
     {
         BorderStyle = BorderStyle.None,
-        BackColor = ThemePalette.Surface,
+        BackColor = ThemePalette.Sidebar,
         ForeColor = ThemePalette.Text
     };
 
@@ -459,27 +708,35 @@ internal sealed class ModernSearchBox : UserControl
         }
 
         float scale = DeviceDpi / 96f;
-        int left = PrefixIcon.Length > 0 ? (int)Math.Round(30 * scale) : (int)Math.Round(10 * scale);
-        int rightPad = (int)Math.Round(10 * scale);
+        int left = PrefixIcon.Length > 0 ? (int)Math.Round(28 * scale) : (int)Math.Round(10 * scale);
+        int rightPad = (int)Math.Round(8 * scale);
         int innerHeight = _inner.PreferredHeight;
+        int minHostH = innerHeight + (int)Math.Round(8 * scale);
+        if (Height < minHostH)
+        {
+            Height = minHostH;
+        }
+
         int top = Math.Max(2, (Height - innerHeight) / 2);
-        _inner.SetBounds(left, top, Math.Max(20, Width - left - rightPad), innerHeight);
+        _inner.BackColor = ThemePalette.Sidebar;
+        _inner.ForeColor = ThemePalette.Text;
+        _inner.SetBounds(left, top, Math.Max(24, Width - left - rightPad), innerHeight);
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        Color backdrop = Parent is DarkNumericInput ? ThemePalette.Surface : (Parent?.BackColor ?? ThemePalette.Background);
+        Color backdrop = Parent is DarkNumericInput ? ThemePalette.Sidebar : (Parent?.BackColor ?? ThemePalette.Background);
         g.Clear(backdrop);
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
         float scale = DeviceDpi / 96f;
-        var rect = new RectangleF(0.75f, 0.75f, Width - 1.75f, Height - 1.75f);
+        var rect = new RectangleF(0.75f, 0.75f, Math.Max(2f, Width - 1.75f), Math.Max(2f, Height - 1.75f));
         using var path = ThemeApplier.CreateRoundedRect(rect, 7.5f * scale);
-        using var fill = new SolidBrush(ThemePalette.Surface);
+        using var fill = new SolidBrush(ThemePalette.Sidebar);
         g.FillPath(fill, path);
 
-        using var pen = new Pen(_focused ? ThemePalette.Accent : ThemePalette.Border, _focused ? 1.4f : 1f);
+        using var pen = new Pen(_focused ? ThemePalette.Accent : ThemePalette.Border, _focused ? 1.5f : 1.1f);
         g.DrawPath(pen, path);
 
         if (PrefixIcon.Length > 0)
@@ -504,7 +761,7 @@ internal sealed class DarkNumericInput : UserControl
     private readonly TextBox _edit = new()
     {
         BorderStyle = BorderStyle.None,
-        BackColor = ThemePalette.Surface,
+        BackColor = ThemePalette.Sidebar,
         ForeColor = ThemePalette.Text,
         Font = Typography.Small,
         TextAlign = HorizontalAlignment.Center
@@ -611,32 +868,42 @@ internal sealed class DarkNumericInput : UserControl
         }
 
         float scale = DeviceDpi / 96f;
-        int btnW = (int)Math.Round(18 * scale);
+        int editH = _edit.PreferredHeight;
+        int minHostH = editH + (int)Math.Round(8 * scale);
+        if (Height < minHostH)
+        {
+            Height = minHostH;
+        }
+
         int pad = 3;
+        int btnW = Math.Min((int)Math.Round(18 * scale), Math.Max(14, (Width - 36) / 3));
         int btnH = Math.Max(14, Height - pad * 2);
 
         _minus.SetBounds(pad, pad, btnW, btnH);
-        _plus.SetBounds(Width - btnW - pad, pad, btnW, btnH);
+        _plus.SetBounds(Math.Max(pad + btnW + 16, Width - btnW - pad), pad, btnW, btnH);
 
-        int editH = _edit.PreferredHeight;
-        int editTop = Math.Max(pad, (Height - editH) / 2);
-        _edit.SetBounds(btnW + pad + 1, editTop, Math.Max(26, Width - (btnW + pad) * 2 - 2), editH);
+        int editTop = Math.Max(2, (Height - editH) / 2);
+        int editLeft = btnW + pad + 2;
+        int editWidth = Math.Max(18, Width - (btnW + pad) * 2 - 4);
+        _edit.BackColor = ThemePalette.Sidebar;
+        _edit.ForeColor = ThemePalette.Text;
+        _edit.SetBounds(editLeft, editTop, editWidth, editH);
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        Color backdrop = Parent is DarkNumericInput ? ThemePalette.Surface : (Parent?.BackColor ?? ThemePalette.Background);
+        Color backdrop = Parent is DarkNumericInput ? ThemePalette.Sidebar : (Parent?.BackColor ?? ThemePalette.Background);
         g.Clear(backdrop);
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
         float scale = DeviceDpi / 96f;
-        var rect = new RectangleF(0.75f, 0.75f, Width - 1.75f, Height - 1.75f);
+        var rect = new RectangleF(0.75f, 0.75f, Math.Max(2f, Width - 1.75f), Math.Max(2f, Height - 1.75f));
         using var path = ThemeApplier.CreateRoundedRect(rect, 6.5f * scale);
-        using var fill = new SolidBrush(ThemePalette.Surface);
+        using var fill = new SolidBrush(ThemePalette.Sidebar);
         g.FillPath(fill, path);
 
-        using var pen = new Pen(_focused ? ThemePalette.Accent : ThemePalette.Border, _focused ? 1.3f : 1f);
+        using var pen = new Pen(_focused ? ThemePalette.Accent : ThemePalette.Border, _focused ? 1.4f : 1.1f);
         g.DrawPath(pen, path);
     }
 
@@ -675,40 +942,45 @@ internal sealed class DarkNumericInput : UserControl
 internal sealed class ProfileNameDialog : Form
 {
     private readonly ModernSearchBox _input;
-    private readonly CheckBox? _copyCheck;
+    private readonly ModernCheckBox? _copyCheck;
 
     public string EnteredName => _input.QueryText.Trim();
     public bool CopyCurrentLayout => _copyCheck?.Checked == true;
 
     private ProfileNameDialog(string title, string prompt, string initialValue, bool showCopyOption)
     {
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96f, 96f);
         Text = title;
+        Icon = BrandVisuals.AppIcon;
         Font = Typography.Body;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterParent;
         MaximizeBox = false;
         MinimizeBox = false;
         ShowInTaskbar = false;
-        ClientSize = new Size(370, showCopyOption ? 182 : 150);
+
+        int S(int v) => (int)Math.Round(v * DeviceDpi / 96f);
+        ClientSize = new Size(S(396), S(showCopyOption ? 198 : 164));
 
         var root = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
             RowCount = showCopyOption ? 4 : 3,
-            Padding = new Padding(18)
+            Padding = new Padding(S(18))
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        var label = new Label { Text = prompt, AutoSize = true, ForeColor = ThemePalette.Muted, Margin = new Padding(0, 0, 0, 8) };
+        var label = new Label { Text = prompt, AutoSize = true, ForeColor = ThemePalette.TextSecondary, Margin = new Padding(0, 0, 0, S(8)) };
         _input = new ModernSearchBox
         {
-            PrefixIcon = "",
+            PrefixIcon = "✎",
             QueryText = initialValue,
-            PlaceholderText = "输入方案名称",
+            PlaceholderText = "输入自定义方案名称",
             Dock = DockStyle.Fill,
-            Height = 34,
-            Margin = new Padding(0, 0, 0, 10)
+            Height = S(34),
+            Margin = new Padding(0, 0, 0, S(10))
         };
 
         root.Controls.Add(label, 0, 0);
@@ -717,12 +989,11 @@ internal sealed class ProfileNameDialog : Form
         int buttonRow = 2;
         if (showCopyOption)
         {
-            _copyCheck = new CheckBox
+            _copyCheck = new ModernCheckBox
             {
                 Text = "复制当前方案的按键布局",
                 Checked = true,
-                AutoSize = true,
-                Margin = new Padding(0, 0, 0, 10)
+                Margin = new Padding(0, 0, 0, S(10))
             };
             root.Controls.Add(_copyCheck, 0, 2);
             buttonRow = 3;
@@ -742,6 +1013,22 @@ internal sealed class ProfileNameDialog : Form
         buttons.Controls.Add(ok);
         buttons.Controls.Add(cancel);
         root.Controls.Add(buttons, 0, buttonRow);
+
+        _input.InputKeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter && EnteredName.Length > 0)
+            {
+                e.SuppressKeyPress = true;
+                DialogResult = DialogResult.OK;
+                Close();
+            }
+            else if (e.KeyCode == Keys.Escape)
+            {
+                e.SuppressKeyPress = true;
+                DialogResult = DialogResult.Cancel;
+                Close();
+            }
+        };
 
         Controls.Add(root);
         AcceptButton = ok;

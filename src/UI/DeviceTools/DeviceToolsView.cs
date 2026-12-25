@@ -151,17 +151,28 @@ internal sealed class DeviceToolsView : UserControl
             stats.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
         }
 
-        int tileHeight = ScaleDpi(54);
+        int tileHeight = ScaleDpi(58);
+        int tileIndex = 0;
         foreach (var (key, shortTitle) in MetricTileLayout)
         {
+            Color tileAccent = tileIndex switch
+            {
+                0 or 1 => ThemePalette.Success,
+                2 or 3 => ThemePalette.Warning,
+                4 or 5 => Color.FromArgb(56, 189, 248),
+                _ => ThemePalette.Accent
+            };
+            tileIndex++;
+
             var cell = new RoundedPanel
             {
                 Dock = DockStyle.Fill,
                 Height = tileHeight,
                 Margin = new Padding(0, 0, ScaleDpi(6), ScaleDpi(6)),
-                Padding = new Padding(ScaleDpi(10), ScaleDpi(5), ScaleDpi(8), ScaleDpi(5)),
+                Padding = new Padding(ScaleDpi(10), ScaleDpi(7), ScaleDpi(8), ScaleDpi(5)),
                 FillColor = ThemePalette.Surface,
-                BorderColor = ThemePalette.Divider,
+                BorderColor = ThemePalette.BorderSubtle,
+                TopAccentColor = Color.FromArgb(145, tileAccent),
                 CornerRadius = 8f
             };
             var title = new Label
@@ -180,7 +191,7 @@ internal sealed class DeviceToolsView : UserControl
                 Dock = DockStyle.Fill,
                 ForeColor = ThemePalette.Text,
                 BackColor = ThemePalette.Surface,
-                Font = Typography.SmallBold,
+                Font = Typography.MetricValue,
                 AutoEllipsis = true,
                 TextAlign = ContentAlignment.MiddleLeft
             };
@@ -409,10 +420,36 @@ internal sealed class DeviceToolsView : UserControl
 
         var item = _fileList.Items[e.Index];
         bool isDir = item is PhoneFile f && f.IsDirectory;
-        var textRect = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, Math.Max(1, e.Bounds.Width - 12), e.Bounds.Height);
+        string badge = isDir ? "目录" : "文件";
+        Color badgeCol = isDir ? ThemePalette.Accent : ThemePalette.Muted;
+
+        float scale = DeviceDpi / 96f;
+        int badgeW = (int)Math.Round(34 * scale);
+        int badgeH = Math.Max(14, e.Bounds.Height - (int)Math.Round(10 * scale));
+        var badgeRect = new RectangleF(e.Bounds.X + 8, e.Bounds.Y + (e.Bounds.Height - badgeH) / 2f, badgeW, badgeH);
+        using (var path = ThemeApplier.CreateRoundedRect(badgeRect, 4f * scale))
+        using (var fill = new SolidBrush(Color.FromArgb(isDir ? 42 : 24, badgeCol)))
+        using (var pen = new Pen(Color.FromArgb(isDir ? 110 : 70, badgeCol), 1f))
+        {
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            e.Graphics.FillPath(fill, path);
+            e.Graphics.DrawPath(pen, path);
+        }
+
         TextRenderer.DrawText(
             e.Graphics,
-            item?.ToString() ?? "",
+            badge,
+            Typography.Caption,
+            Rectangle.Round(badgeRect),
+            isDir ? ThemePalette.AccentHover : ThemePalette.Muted,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+        string displayName = item is PhoneFile pf ? pf.Name : (item?.ToString() ?? "");
+        int textLeft = e.Bounds.X + 14 + badgeW;
+        var textRect = new Rectangle(textLeft, e.Bounds.Y, Math.Max(1, e.Bounds.Right - textLeft - 8), e.Bounds.Height);
+        TextRenderer.DrawText(
+            e.Graphics,
+            displayName,
             isDir ? Typography.BodyBold : Typography.Body,
             textRect,
             isDir ? ThemePalette.Text : ThemePalette.TextSecondary,

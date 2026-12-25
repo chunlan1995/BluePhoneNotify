@@ -17,9 +17,8 @@ internal static class InputAndWorkbenchTests
         runner.Add("Input/IsInputFocused, ShouldRecenter & TwoFingerSwipePoints geometry", () =>
         {
             Assert.True(InputMapperEngine.IsInputFocused((IntPtr)1, (IntPtr)1, (IntPtr)2, false), "Overlay focused");
-            Assert.True(InputMapperEngine.IsInputFocused((IntPtr)2, (IntPtr)1, (IntPtr)2, true), "Host focused during drag");
+            Assert.True(InputMapperEngine.IsInputFocused((IntPtr)2, (IntPtr)1, (IntPtr)2, false), "Standalone EmulatorForm host focused");
             Assert.False(InputMapperEngine.IsInputFocused((IntPtr)3, (IntPtr)1, (IntPtr)2, true), "Unrelated window");
-            Assert.False(InputMapperEngine.IsInputFocused((IntPtr)2, (IntPtr)1, (IntPtr)2, false), "Host without drag");
 
             var profile = new GameProfile();
             Assert.False(InputMapperEngine.ShouldRecenter(new Point(650, 450), new Size(1000, 1000), profile), "Inside look range");
@@ -38,65 +37,297 @@ internal static class InputAndWorkbenchTests
             var screen = new Size(2000, 1000);
             engine.BeginPlayMode(profile, _ => false);
 
-            // Tick 1: initial recenter frame
             var first = engine.Step(true, true, false, true, Point.Empty, screen, profile, _ => false);
             Assert.True(first.LockCursor && first.RecenterCursor, "First frame must lock and recenter cursor");
 
-            // Tick 2: first delta lands aim touch down at center (1000, 500)
             var second = engine.Step(true, true, false, true, new Point(1, 0), screen, profile, _ => false);
             Assert.Equal(1, second.Commands.Count);
             Assert.Equal(TouchAction.Down, second.Commands[0].Action);
             Assert.Equal(new Point(1000, 500), second.Commands[0].Point);
 
-            // Ticks 3..5: 3 ticks of +1px at 0.25 sensitivity -> 0.75px accumulated (no move yet)
             for (int i = 0; i < 3; i++)
             {
                 var sub = engine.Step(true, true, false, true, new Point(1, 0), screen, profile, _ => false);
                 Assert.Equal(0, sub.Commands.Count, "Sub-pixel below 1px should accumulate without jitter");
             }
 
-            // Tick 6: 4th tick reaches 1.0px -> emits Move to (1001, 500)!
             var moved = engine.Step(true, true, false, true, new Point(1, 0), screen, profile, _ => false);
             Assert.Equal(1, moved.Commands.Count);
             Assert.Equal(TouchAction.Move, moved.Commands[0].Action);
             Assert.Equal(new Point(1001, 500), moved.Commands[0].Point);
         });
 
-        runner.Add("Input/F8 toggle, blocked initially-held keys, F1/Alt free cursor, Esc & blur release", () =>
+        runner.Add("Input/FPS Alt Toggle & Hold free-cursor keeps WASD running while releasing Aim and LButton fire", () =>
         {
             var engine = new InputMapperEngine();
-            var profile = new GameProfile { Fps = false };
-            var screen = new Size(1920, 1080);
-            var pressed = new HashSet<Keys> { Keys.W }; // W is already held before entering play mode
+            var profile = new GameProfile
+            {
+                Fps = true,
+                AltCursorMode = FreeCursorTriggerMode.Toggle
+            };
+            var screen = new Size(2000, 1000);
+            var pressed = new HashSet<Keys> { Keys.W }; // Initially held W blocked until released
 
             engine.BeginPlayMode(profile, pressed.Contains);
+            var blocked = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains);
+            Assert.Equal(0, blocked.Commands.Count, "Initially held W must stay blocked");
 
-            // While W stays held, it must remain blocked (no wheel touch emitted)
-            var blockedStep = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains);
-            Assert.Equal(0, blockedStep.Commands.Count, "Initially held key must stay blocked until released");
-
-            // Release W then press W again -> now wheel activates!
+            // Release W, then press W + LButton fire + move mouse -> Wheel, Fire, and Aim all engage!
             pressed.Clear();
             engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains);
+
             pressed.Add(Keys.W);
-            var activeStep = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains);
-            Assert.True(activeStep.Commands.Any(c => c.PointerId == InputMapperEngine.WheelPointerId && c.Action == TouchAction.Down),
-                "Wheel must start once unblocked");
+            pressed.Add(Keys.LButton);
+            var engage = engine.Step(true, true, false, true, new Point(10, 0), screen, profile, pressed.Contains);
+            Assert.True(engage.LockCursor);
+            Assert.True(engage.Commands.Any(c => c.PointerId == InputMapperEngine.WheelPointerId && c.Action == TouchAction.Down));
+            Assert.True(engage.Commands.Any(c => c.PointerId == InputMapperEngine.AimPointerId && c.Action == TouchAction.Down));
+            Assert.True(engage.Commands.Any(c => c.PointerId >= TouchSlotAllocator.FirstSlotId && c.Action == TouchAction.Down),
+                "LButton fire must press down");
 
-            // Alt temporary free cursor must release active touches
+            // Tap Alt once (Toggle mode) -> Cursor unlocks, Aim & LButton fire release, WASD wheel MUST NOT release!
             pressed.Add(Keys.Menu);
-            var altStep = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains);
-            Assert.True(altStep.Commands.Any(c => c.PointerId == InputMapperEngine.WheelPointerId && c.Action == TouchAction.Up),
-                "Alt must release active wheel pointer");
-            Assert.False(altStep.LockCursor, "Alt must unlock cursor");
+            var altOpen = engine.Step(true, true, false, true, new Point(15, 0), screen, profile, pressed.Contains);
+            Assert.False(altOpen.LockCursor, "Alt toggle must unlock cursor");
+            Assert.True(engine.IsFreeCursorActive);
+            Assert.True(altOpen.Commands.Any(c => c.PointerId == InputMapperEngine.AimPointerId && c.Action == TouchAction.Up),
+                "Aim pointer must release on Alt");
+            Assert.True(altOpen.Commands.Any(c => c.PointerId >= TouchSlotAllocator.FirstSlotId && c.Action == TouchAction.Up),
+                "LButton fire pointer must release on Alt so inventory clicks don't shoot");
+            Assert.False(altOpen.Commands.Any(c => c.PointerId == InputMapperEngine.WheelPointerId && c.Action == TouchAction.Up),
+                "WASD movement wheel MUST keep running uninterrupted when Alt opens cursor!");
 
-            // Re-engage wheel then lose focus -> must release touches and request Browse mode
+            // Release Alt physical key -> stays in FreeCursor because AltCursorMode == Toggle!
             pressed.Remove(Keys.Menu);
-            engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains);
-            engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains);
-            var blurStep = engine.Step(true, isFocused: false, false, true, Point.Empty, screen, profile, pressed.Contains);
-            Assert.Equal(WorkbenchMode.Browse, blurStep.RequestedMode);
+            var stillFree = engine.Step(true, true, false, true, new Point(10, 0), screen, profile, pressed.Contains);
+            Assert.False(stillFree.LockCursor);
+            Assert.True(engine.IsFreeCursorActive);
+
+            // Tap Alt again -> returns to FPS locked crosshair! (LButton still held is blocked until re-clicked)
+            pressed.Add(Keys.Menu);
+            var altClose = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains);
+            Assert.True(altClose.LockCursor, "Second Alt tap must re-lock FPS cursor");
+            Assert.False(engine.IsFreeCursorActive);
+
+            // Focus loss still releases 100% of pointers including WASD wheel and returns to Browse mode
+            var blur = engine.Step(true, isFocused: false, false, true, Point.Empty, screen, profile, pressed.Contains);
+            Assert.Equal(WorkbenchMode.Browse, blur.RequestedMode);
             Assert.Equal(0, engine.ActivePointerCount, "Focus loss must clear all active pointers");
+        });
+
+        runner.Add("Input/FreeLook eye, Shift sprint, TurboTap, Swipe, WheelUp weapon tap & RPG HoldKey camera", () =>
+        {
+            var engine = new InputMapperEngine();
+            var screen = new Size(2000, 1000);
+            var profile = new GameProfile
+            {
+                Fps = true,
+                Radius = 0.10f,
+                WheelSprintKey = Keys.LShiftKey,
+                WheelSprintMultiplier = 1.6f,
+                Bindings =
+                [
+                    new TouchBinding { Name = "小眼睛", Key = Keys.V, X = 0.75f, Y = 0.25f, Kind = TouchBindingKind.FreeLook, FreeLookSensitivity = 2.0f },
+                    new TouchBinding { Name = "连点拾取", Key = Keys.F, X = 0.70f, Y = 0.60f, Kind = TouchBindingKind.TurboTap, TurboCps = 10 },
+                    new TouchBinding { Name = "翻滚划屏", Key = Keys.E, X = 0.50f, Y = 0.80f, EndX = 0.50f, EndY = 0.40f, SwipeDurationMs = 100, Kind = TouchBindingKind.Swipe },
+                    new TouchBinding { Name = "切主武器", Key = GameKeys.WheelUp, X = 0.45f, Y = 0.90f, Kind = TouchBindingKind.Tap }
+                ]
+            };
+
+            var pressed = new HashSet<Keys>();
+            engine.BeginPlayMode(profile, pressed.Contains);
+            engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 0);
+
+            // 1. Shift + W sprint pushes wheel further than normal W
+            pressed.Add(Keys.W);
+            var walkStep = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 10);
+            int normalWheelY = walkStep.Commands.Last(c => c.PointerId == InputMapperEngine.WheelPointerId).Point.Y;
+
+            pressed.Add(Keys.LShiftKey);
+            var sprintStep = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 20);
+            int sprintWheelY = sprintStep.Commands.Last(c => c.PointerId == InputMapperEngine.WheelPointerId).Point.Y;
+            Assert.True(sprintWheelY < normalWheelY - 40, "Shift sprint must push joystick further upward than normal walk");
+
+            // 2. Hold V FreeLook Eye diverts mouse delta to FreeLookPointerId while keeping WASD running
+            pressed.Add(Keys.V);
+            var eyeDown = engine.Step(true, true, false, true, new Point(10, 0), screen, profile, pressed.Contains, nowMsOverride: 30);
+            Assert.True(engine.IsFreeLookActive);
+            Assert.True(eyeDown.Commands.Any(c => c.PointerId == InputMapperEngine.FreeLookPointerId && c.Action == TouchAction.Down));
+            Assert.True(eyeDown.Commands.Any(c => c.PointerId == InputMapperEngine.FreeLookPointerId && c.Action == TouchAction.Move && c.Point.X == 1520),
+                "FreeLook sensitivity 2.0x must move 1500 -> 1520 on +10 delta");
+            pressed.Remove(Keys.V);
+            var eyeUp = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 40);
+            Assert.False(engine.IsFreeLookActive);
+            Assert.True(eyeUp.Commands.Any(c => c.PointerId == InputMapperEngine.FreeLookPointerId && c.Action == TouchAction.Up));
+
+            // 3. TurboTap (10 CPS = 100ms period, 24ms down / 76ms up)
+            pressed.Add(Keys.F);
+            var t0 = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 100);
+            Assert.True(t0.Commands.Any(c => c.PointerId >= 10 && c.Action == TouchAction.Down), "Turbo initial down");
+            var t1 = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 130);
+            Assert.True(t1.Commands.Any(c => c.PointerId >= 10 && c.Action == TouchAction.Up), "Turbo duty cycle up");
+            var t2 = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 210);
+            Assert.True(t2.Commands.Any(c => c.PointerId >= 10 && c.Action == TouchAction.Down), "Turbo second pulse down");
+            pressed.Remove(Keys.F);
+            engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 220);
+
+            // 4. Directional Swipe (100ms from Y=800 to Y=400)
+            pressed.Add(Keys.E);
+            var sStart = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 300);
+            Assert.True(sStart.Commands.Any(c => c.Action == TouchAction.Down && c.Point == new Point(1000, 800)));
+            var sMid = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 350);
+            Assert.True(sMid.Commands.Any(c => c.Action == TouchAction.Move && c.Point == new Point(1000, 600)));
+            var sEnd = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 405);
+            Assert.True(sEnd.Commands.Any(c => c.Action == TouchAction.Up));
+            pressed.Remove(Keys.E);
+
+            // 5. WheelUp weapon tap pulse
+            var wDown = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, wheelSteps: 1, nowMsOverride: 500);
+            Assert.True(wDown.Commands.Any(c => c.Action == TouchAction.Down && c.Point == new Point(900, 900)));
+            var wUp = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, wheelSteps: 0, nowMsOverride: 560);
+            Assert.True(wUp.Commands.Any(c => c.Action == TouchAction.Up));
+
+            // 6. RPG HoldKey Camera Mode (unlocked normally, locks only while RButton held)
+            pressed.Clear();
+            profile.EffectiveCameraMode = CameraControlMode.HoldKey;
+            profile.CameraHoldKey = Keys.RButton;
+            engine.BeginPlayMode(profile, pressed.Contains);
+            var rpgIdle = engine.Step(true, true, false, true, new Point(10, 0), screen, profile, pressed.Contains, nowMsOverride: 600);
+            Assert.False(rpgIdle.LockCursor, "RPG HoldKey camera must keep cursor free when RButton is not held");
+            pressed.Add(Keys.RButton);
+            var rpgHold1 = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 610);
+            Assert.True(rpgHold1.LockCursor, "Holding RButton must engage RPG camera lock");
+            var rpgHold2 = engine.Step(true, true, false, true, new Point(12, 0), screen, profile, pressed.Contains, nowMsOverride: 620);
+            Assert.True(rpgHold2.Commands.Any(c => c.PointerId == InputMapperEngine.AimPointerId && c.Action == TouchAction.Down));
+        });
+
+        runner.Add("Workbench/Emulator daily controls: Back/Home/Recents, Chinese paste, scroll & APK/file drop", async () =>
+        {
+            using var dir = new TempTestDirectory("emu-daily");
+            var paths = new AppPaths(dir.Path);
+            var state = new FakeScenarioState();
+            var fakeAdb = new FakeAdbClient(state);
+            await using var hub = new ControlChannelHub(new FakeControlChannelFactory(state));
+            await using var controller = new WorkbenchController(
+                fakeAdb,
+                new FakeVideoProcessFactory(),
+                hub,
+                new GameProfileStore(paths.DataDirectory),
+                paths,
+                previewMode: true);
+
+            var channel = new FakeControlChannel("usb", false, state);
+            controller.AttachChannelForTesting(channel, new Size(1080, 2400));
+
+            controller.SendAndroidBack();
+            controller.SendAndroidHome();
+            controller.SendAndroidAppSwitch();
+            controller.SendVolumeStep(up: true);
+            controller.ToggleNotificationPanel();
+            controller.SendRotateDevice();
+
+            Assert.True(channel.SentControlActions.Contains("back-or-screen-on"));
+            Assert.True(channel.SentKeycodes.Any(k => k.Keycode == AndroidKeycodes.Home && k.Action == TouchAction.Down));
+            Assert.True(channel.SentKeycodes.Any(k => k.Keycode == AndroidKeycodes.AppSwitch && k.Action == TouchAction.Down));
+            Assert.True(channel.SentKeycodes.Any(k => k.Keycode == AndroidKeycodes.VolumeUp));
+            Assert.True(channel.SentControlActions.Contains("expand-notifications"));
+            Assert.True(channel.SentControlActions.Contains("rotate-device"));
+
+            // ASCII goes via SendText; Chinese text goes via instant SetClipboard(paste: true)
+            controller.SendBrowseText("abc123");
+            Assert.Equal("abc123", channel.SentTexts.Single());
+            controller.SendBrowseText("你好模拟器");
+            Assert.Equal(("你好模拟器", true), channel.SentClipboards.Single());
+
+            // Phone clipboard sync event ignores echo of own sent clipboard and forwards external phone copies
+            string? syncedFromPhone = null;
+            controller.PhoneClipboardReceived += s => syncedFromPhone = s;
+            channel.SimulatePhoneClipboard("你好模拟器");
+            Assert.Null(syncedFromPhone, "Own pasted clipboard must not echo back");
+            channel.SimulatePhoneClipboard("手机端复制的验证码 8848");
+            Assert.Equal("手机端复制的验证码 8848", syncedFromPhone);
+
+            // Smooth scroll event
+            await controller.SendBrowseScrollAsync(new Point(540, 1200), wheelDelta: -120);
+            Assert.Equal(1, channel.SentScrolls.Count);
+            Assert.True(channel.SentScrolls[0].VScroll < 0f);
+
+            // Drag & drop: .apk triggers adb install -r, regular file triggers adb push to /sdcard/Download
+            string sampleApk = Path.Combine(dir.Path, "demo.apk");
+            string sampleDoc = Path.Combine(dir.Path, "photo.png");
+            File.WriteAllText(sampleApk, "synthetic-apk");
+            File.WriteAllText(sampleDoc, "synthetic-png");
+
+            await controller.HandleDroppedFilesAsync([sampleApk, sampleDoc]);
+            var adbCalls = state.SnapshotCalls();
+            Assert.True(adbCalls.Any(c => c.Contains("install -r") && c.Contains("demo.apk")), "APK drop must invoke adb install -r");
+            Assert.True(adbCalls.Any(c => c.Contains("push") && c.Contains("/sdcard/Download/photo-")), "File drop must push to /sdcard/Download");
+
+            // Verify automatic keybinding persistence when leaving Edit mode (never lose edits on close/F8!)
+            await using var realSaveController = new WorkbenchController(
+                fakeAdb,
+                new FakeVideoProcessFactory(),
+                hub,
+                new GameProfileStore(paths.DataDirectory),
+                paths,
+                previewMode: false);
+            Assert.Equal("default", realSaveController.ActiveDescriptor.Id);
+            realSaveController.TrySetMode(WorkbenchMode.Edit, _ => false);
+            realSaveController.ActiveProfile.WheelX = 0.31f;
+            realSaveController.MarkProfileDirty();
+            realSaveController.TrySetMode(WorkbenchMode.Browse, _ => false); // leaving Edit must auto-save!
+
+            string defaultJsonPath = Path.Combine(paths.DataDirectory, "mapping-default.json");
+            Assert.True(File.Exists(defaultJsonPath), "Leaving Edit mode with dirty changes must auto-save mapping-default.json");
+            var reloaded = new GameProfileStore(paths.DataDirectory).Load(realSaveController.ActiveDescriptor);
+            Assert.True(Math.Abs(reloaded.WheelX - 0.31f) < 0.001f, "Auto-saved WheelX must persist on disk");
+
+            // Verify custom profile naming & built-in profile renaming persistence
+            var customDesc = realSaveController.CreateProfile("和平精英专属", copyCurrent: true);
+            Assert.Equal("和平精英专属", customDesc.DisplayName);
+            Assert.True(File.Exists(customDesc.FilePath), "Custom named profile file must exist on disk");
+
+            var renamedDesc = realSaveController.RenameActiveProfile("暗区突围全键位");
+            Assert.Equal("暗区突围全键位", renamedDesc.DisplayName);
+            var listedAfterRename = new GameProfileStore(paths.DataDirectory).ListProfiles();
+            Assert.True(listedAfterRename.Any(p => p.Id == renamedDesc.Id && p.DisplayName == "暗区突围全键位"),
+                "Renamed custom profile name must reload from disk");
+
+            // Verify special keys (Tab, CapsLock, Arrows, Enter) capture via ProcessHostCmdKey & 1-click Play toggle stability
+            using var view = new WorkbenchView(controller);
+            view.CreateControl();
+            controller.TrySetMode(WorkbenchMode.Edit, _ => false);
+
+            // Click key capture button and record Tab (previously swallowed by ProcessDialogKey!)
+            view.EditorPanel.KeyCaptureButton.PerformClick();
+            Assert.True(view.ProcessHostCmdKey(IntPtr.Zero, Keys.Tab), "Tab must be intercepted during key recording");
+            Assert.Equal(Keys.Tab, controller.ActiveProfile.Bindings[0].Key);
+            Assert.Equal("Tab", GameProfile.FormatKeyLabel(controller.ActiveProfile.Bindings[0].Key));
+
+            // Record CapsLock (Keys.Capital) on second binding
+            view.PreviewSelectTarget(MappingTargetKind.Touch, 1);
+            view.EditorPanel.KeyCaptureButton.PerformClick();
+            Assert.True(view.ProcessHostCmdKey(IntPtr.Zero, Keys.Capital), "CapsLock must be intercepted during key recording");
+            Assert.Equal(Keys.Capital, controller.ActiveProfile.Bindings[1].Key);
+            Assert.Equal("CapsLock", GameProfile.FormatKeyLabel(controller.ActiveProfile.Bindings[1].Key));
+
+            // Single-click CaptureToggleButton ('开始游玩 · F8') enters Play mode immediately and Space/Tab/CapsLock do NOT kick out of Play mode
+            view.CaptureToggleButton.PerformClick();
+            Assert.Equal(WorkbenchMode.Play, controller.Mode, "Single click on F8 button must enter Play mode reliably");
+            Assert.True(view.ProcessHostCmdKey(IntPtr.Zero, Keys.Space), "Space in Play mode must not click focused toolbar button");
+            Assert.True(view.ProcessHostCmdKey(IntPtr.Zero, Keys.Tab), "Tab in Play mode must not shift toolbar focus");
+            Assert.True(view.ProcessHostCmdKey(IntPtr.Zero, Keys.Capital), "CapsLock in Play mode must stay in Play mode");
+            Assert.Equal(WorkbenchMode.Play, controller.Mode, "Special keys in Play mode must never bounce back to Browse");
+
+            // Verify InputMapperEngine triggers touch slots for Tab and CapsLock in Play mode
+            var engine = new InputMapperEngine();
+            var specialDown = new HashSet<Keys>();
+            engine.BeginPlayMode(controller.ActiveProfile, specialDown.Contains);
+            engine.Step(true, true, false, false, Point.Empty, new Size(1920, 1080), controller.ActiveProfile, specialDown.Contains, nowMsOverride: 10);
+            specialDown.Add(Keys.Tab);
+            specialDown.Add(Keys.Capital);
+            var specialStep = engine.Step(true, true, false, false, Point.Empty, new Size(1920, 1080), controller.ActiveProfile, specialDown.Contains, nowMsOverride: 20);
+            Assert.Equal(2, specialStep.Commands.Count(c => c.Action == TouchAction.Down), "Tab and CapsLock must both emit touch Down");
         });
 
         runner.Add("Workbench/ViewportMath VideoBounds, ZoomAt anchor preservation & off-canvas rejection", () =>
@@ -176,14 +407,12 @@ internal static class InputAndWorkbenchTests
                 var brokenChannel = new FakeControlChannel("usb", false, state) { ThrowOnTouch = true };
                 controller.AttachChannelForTesting(brokenChannel, new Size(1920, 1080));
 
-                // Put pointer 99 active before simulating broken write
                 brokenChannel.ThrowOnTouch = false;
                 controller.SendDirectTouch(InputMapperEngine.NormalPointerId, new Point(300, 300), down: true);
                 brokenChannel.ThrowOnTouch = true;
 
                 using var overlay = new MappingOverlayForm();
                 view.WireOverlayEvents(overlay);
-                // Start normal drag via a valid touch then break it
                 if (action == "PointerMove")
                 {
                     brokenChannel.ThrowOnTouch = false;

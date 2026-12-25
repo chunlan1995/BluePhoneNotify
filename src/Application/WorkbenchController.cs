@@ -12,6 +12,8 @@ internal sealed class WorkbenchController : IAsyncDisposable
     private readonly IVideoProcessFactory _videoFactory;
     private readonly ControlChannelHub _channelHub;
     private readonly GameProfileStore _profileStore;
+    private readonly EmulatorSettingsStore _settingsStore;
+    private readonly DeviceToolsService _deviceTools;
     private readonly AppPaths _paths;
     private readonly bool _previewMode;
     private readonly CancellationTokenSource _shutdownCts = new();
@@ -22,11 +24,16 @@ internal sealed class WorkbenchController : IAsyncDisposable
     private bool _busy;
     private bool _swiping;
     private bool _closing;
+    private bool _notificationPanelOpen;
+    private bool _profileDirty;
+    private string _lastSentClipboard = "";
 
     public InputMapperEngine InputEngine { get; } = new();
     public List<GameProfileDescriptor> Profiles { get; private set; } = [];
     public GameProfileDescriptor ActiveDescriptor { get; private set; }
     public GameProfile ActiveProfile { get; private set; }
+    public EmulatorSettings Settings { get; private set; }
+    public bool IsProfileDirty => _profileDirty;
 
     public WorkbenchMode Mode { get; private set; } = WorkbenchMode.Browse;
     public Size PhoneScreenSize { get; private set; }
@@ -34,11 +41,13 @@ internal sealed class WorkbenchController : IAsyncDisposable
     public PointF ViewPan { get; private set; } = PointF.Empty;
     public bool IsBusy => _busy;
     public bool IsSwiping => _swiping;
+    public bool IsPreviewMode => _previewMode;
     public bool IsStreaming => _video != null && !_video.HasExited;
     public bool IsChannelConnected => _channel is { Connected: true };
     public IntPtr VideoWindowHandle => _video?.WindowHandle ?? IntPtr.Zero;
     public bool IsActiveProfileBuiltIn => GameProfileStore.IsBuiltIn(ActiveDescriptor.Id);
     public string ConnectedSerial => _connectedSerial;
+    public DeviceToolsService DeviceTools => _deviceTools;
 
     public Func<string, bool, Task>? SharedPhysicalScreenControl { get; set; }
     public Func<string, Task>? SharedPhysicalScreenRefresh { get; set; }
@@ -52,6 +61,8 @@ internal sealed class WorkbenchController : IAsyncDisposable
     public event Action? ViewportChanged;
     public event Action? OrientationChanged;
     public event Action? ProfilesChanged;
+    public event Action? SettingsChanged;
+    public event Action<string>? PhoneClipboardReceived;
 
     public WorkbenchController(
         IAdbClient adb,
@@ -59,7 +70,9 @@ internal sealed class WorkbenchController : IAsyncDisposable
         ControlChannelHub channelHub,
         GameProfileStore profileStore,
         AppPaths paths,
-        bool previewMode = false)
+        bool previewMode = false,
+        EmulatorSettingsStore? settingsStore = null,
+        DeviceToolsService? deviceTools = null)
     {
         _adb = adb;
         _videoFactory = videoFactory;
@@ -67,7 +80,10 @@ internal sealed class WorkbenchController : IAsyncDisposable
         _profileStore = profileStore;
         _paths = paths;
         _previewMode = previewMode;
+        _settingsStore = settingsStore ?? new EmulatorSettingsStore(paths.EmulatorSettingsPath);
+        _deviceTools = deviceTools ?? new DeviceToolsService(adb, paths);
 
+        Settings = _previewMode ? new EmulatorSettings() : _settingsStore.Load();
         Profiles = _profileStore.ListProfiles();
         ActiveDescriptor = Profiles[0];
         ActiveProfile = GameProfile.CreateDefault(ActiveDescriptor.DefaultFps, ActiveDescriptor.DisplayName);
@@ -77,9 +93,59 @@ internal sealed class WorkbenchController : IAsyncDisposable
         }
     }
 
+    public void UpdateSettings(Action<EmulatorSettings> mutate, bool persist = true)
+    {
+        mutate(Settings);
+        Settings.Normalize();
+        if (persist && !_previewMode)
+        {
+            try { _settingsStore.Save(Settings); } catch { }
+        }
+
+        SettingsChanged?.Invoke();
+    }
+
+    public async Task ApplyStreamQualityAndRestartIfStreamingAsync(Action<EmulatorSettings> mutate, CancellationToken ct = default)
+    {
+        bool wasStreaming = IsStreaming;
+        UpdateSettings(mutate);
+        if (wasStreaming)
+        {
+            ExitPlayModeIfActive();
+            await StopStreamAsync();
+            await StartStreamAsync(ct);
+        }
+    }
+
+    public void MarkProfileDirty()
+    {
+        _profileDirty = true;
+    }
+
+    public bool AutoSaveIfDirty()
+    {
+        if (!_profileDirty || _previewMode)
+        {
+            return false;
+        }
+
+        try
+        {
+            _profileStore.Save(ActiveDescriptor, ActiveProfile);
+            _profileDirty = false;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public bool TryLoadProfile(GameProfileDescriptor descriptor, out string? errorMessage)
     {
+        AutoSaveIfDirty();
         ActiveDescriptor = descriptor;
+        _profileDirty = false;
         try
         {
             ActiveProfile = _profileStore.Load(descriptor);
@@ -97,7 +163,20 @@ internal sealed class WorkbenchController : IAsyncDisposable
     public void SaveActiveProfile()
     {
         _profileStore.Save(ActiveDescriptor, ActiveProfile);
-        StatusChanged?.Invoke("配置已保存。切换游戏前请保存；初始触点需要按游戏布局校准。");
+        _profileDirty = false;
+        StatusChanged?.Invoke($"方案「{ActiveDescriptor.DisplayName}」已保存（共 {ActiveProfile.Bindings.Count} 个键位）。");
+    }
+
+    public GameProfileDescriptor SaveActiveAsDefaultProfile()
+    {
+        var saved = _profileStore.SaveAsDefault(ActiveProfile);
+        Profiles = _profileStore.ListProfiles();
+        ActiveDescriptor = Profiles.First(p => string.Equals(p.Id, saved.Id, StringComparison.OrdinalIgnoreCase));
+        ActiveProfile = _profileStore.Load(ActiveDescriptor);
+        _profileDirty = false;
+        ProfilesChanged?.Invoke();
+        StatusChanged?.Invoke($"当前键位已保存为「{ActiveDescriptor.DisplayName}」（下次启动默认加载）。");
+        return ActiveDescriptor;
     }
 
     public GameProfileDescriptor CreateProfile(string name, bool copyCurrent)
@@ -185,6 +264,9 @@ internal sealed class WorkbenchController : IAsyncDisposable
             return true;
         }
 
+        bool leavingEdit = Mode == WorkbenchMode.Edit && nextMode != WorkbenchMode.Edit;
+        bool autoSaved = leavingEdit && AutoSaveIfDirty();
+
         ReleaseAllInputs();
 
         if (nextMode == WorkbenchMode.Play)
@@ -207,17 +289,22 @@ internal sealed class WorkbenchController : IAsyncDisposable
 
             DispatchCommands(InputEngine.BeginPlayMode(ActiveProfile, isKeyDown));
             Mode = WorkbenchMode.Play;
-            _video?.SetTitle("PhoneNotify - 映射中 · F8/Esc 暂停");
-            StatusChanged?.Invoke("游玩 · F1 锁定/自由光标 · Alt 临时解锁 · F8/Esc 关闭捕获");
+            _video?.SetTitle("PhoneNotify - 模拟游玩中 · F8/Esc 暂停");
+            string altLabel = GameProfile.FormatKeyLabel(ActiveProfile.FreeCursorKey);
+            string altModeText = ActiveProfile.AltCursorMode == FreeCursorTriggerMode.Toggle
+                ? $"{altLabel} 切换鼠标"
+                : $"按住 {altLabel} 呼出鼠标";
+            StatusChanged?.Invoke($"游玩中 · {altModeText}（奔跑不断触） · F12 键位提示 · F8/Esc 退出捕获");
             ModeChanged?.Invoke(Mode);
             return true;
         }
 
         Mode = nextMode;
-        _video?.SetTitle("PhoneNotify - 映射暂停 · F8 启用");
+        _video?.SetTitle("PhoneNotify - 手机模拟器");
         StatusChanged?.Invoke(nextMode == WorkbenchMode.Edit
-            ? "编辑 · 拖动控件定位；轮盘方块调整范围；选中触点录入按键。"
-            : "实时串流 · 点击拖动操作手机 · F8 捕获/释放键鼠 · 编辑按键独立呼出");
+            ? "键位编辑 · 修改后退出编辑或关闭窗口均会自动保存；也可在“方案 ⋯”中存为 Default 默认方案。"
+            : (autoSaved ? $"键位已自动保存到「{ActiveDescriptor.DisplayName}」 · " : "") +
+              "模拟器浏览 · 右键返回 · 中键桌面 · 滚轮滑动 · Ctrl+V 粘贴中文 · F8 游玩");
         ModeChanged?.Invoke(Mode);
         return true;
     }
@@ -236,7 +323,15 @@ internal sealed class WorkbenchController : IAsyncDisposable
 
     public void SuspendPage()
     {
-        ExitPlayModeIfActive();
+        if (Mode != WorkbenchMode.Browse)
+        {
+            TrySetMode(WorkbenchMode.Browse, _ => false);
+        }
+        else
+        {
+            AutoSaveIfDirty();
+            ReleaseAllInputs();
+        }
     }
 
     public void ReleaseAllInputs()
@@ -270,12 +365,266 @@ internal sealed class WorkbenchController : IAsyncDisposable
 
     private void DispatchCommand(TouchCommand cmd)
     {
-        if (_channel == null)
+        _channel?.SendTouch(cmd.PointerId, cmd.Action, cmd.Point, PhoneScreenSize);
+    }
+
+    // --- Emulator Daily Direct Control Actions ---
+
+    public void SendAndroidBack()
+    {
+        if (_channel is not { Connected: true }) return;
+        _channel.SendBackOrScreenOn();
+    }
+
+    public void SendAndroidHome()
+    {
+        if (_channel is not { Connected: true }) return;
+        _channel.SendKeyTap(AndroidKeycodes.Home);
+    }
+
+    public void SendAndroidAppSwitch()
+    {
+        if (_channel is not { Connected: true }) return;
+        _channel.SendKeyTap(AndroidKeycodes.AppSwitch);
+    }
+
+    public void SendVolumeStep(bool up)
+    {
+        if (_channel is not { Connected: true }) return;
+        _channel.SendKeyTap(up ? AndroidKeycodes.VolumeUp : AndroidKeycodes.VolumeDown);
+    }
+
+    public void SendRotateDevice()
+    {
+        if (_channel is not { Connected: true })
+        {
+            StatusChanged?.Invoke("请先连接手机画面。");
+            return;
+        }
+
+        ExitPlayModeIfActive();
+        _channel.RotateDevice();
+        StatusChanged?.Invoke("已向手机发送屏幕旋转指令。");
+    }
+
+    public void ToggleNotificationPanel(bool quickSettings = false)
+    {
+        if (_channel is not { Connected: true })
+        {
+            StatusChanged?.Invoke("请先连接手机画面。");
+            return;
+        }
+
+        if (quickSettings)
+        {
+            _channel.ExpandQuickSettings();
+            _notificationPanelOpen = true;
+            return;
+        }
+
+        if (_notificationPanelOpen)
+        {
+            _channel.CollapsePanels();
+            _notificationPanelOpen = false;
+        }
+        else
+        {
+            _channel.ExpandNotifications();
+            _notificationPanelOpen = true;
+        }
+    }
+
+    public void SendBrowseText(string text)
+    {
+        if (_channel is not { Connected: true } || string.IsNullOrEmpty(text))
         {
             return;
         }
 
-        _channel.SendTouch(cmd.PointerId, cmd.Action, cmd.Point, PhoneScreenSize);
+        // Pure ASCII short strings go via fast INJECT_TEXT; CJK / Unicode / multi-char goes via instant SET_CLIPBOARD + paste!
+        bool pureAscii = text.All(c => c >= 0x20 && c <= 0x7E);
+        if (pureAscii && text.Length <= 64)
+        {
+            _channel.SendText(text);
+        }
+        else
+        {
+            PasteTextToPhone(text);
+        }
+    }
+
+    public void PasteTextToPhone(string text)
+    {
+        if (_channel is not { Connected: true } || string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        _lastSentClipboard = text;
+        _channel.SetClipboard(text, paste: true);
+    }
+
+    public void RequestPhoneCopy(bool cut = false)
+    {
+        if (_channel is not { Connected: true })
+        {
+            return;
+        }
+
+        _channel.RequestClipboard(cut ? ScrcpyCopyKey.Cut : ScrcpyCopyKey.Copy);
+    }
+
+    public void SendBrowseKey(int androidKeycode, int metaState = 0)
+    {
+        if (_channel is not { Connected: true })
+        {
+            return;
+        }
+
+        _channel.SendKeyTap(androidKeycode, metaState);
+    }
+
+    public async Task SendBrowseScrollAsync(Point phonePoint, int wheelDelta, bool horizontal = false)
+    {
+        if (_channel is not { Connected: true } || PhoneScreenSize.IsEmpty || wheelDelta == 0)
+        {
+            return;
+        }
+
+        if (!Settings.TouchScrollFallback)
+        {
+            float normalizedStep = Math.Clamp(wheelDelta / 120f * 0.25f, -1f, 1f);
+            float h = horizontal ? normalizedStep : 0f;
+            float v = horizontal ? 0f : normalizedStep;
+            _channel.SendScroll(phonePoint, PhoneScreenSize, h, v);
+            return;
+        }
+
+        // Fallback short touch drag for apps ignoring standard Android scroll events
+        if (_swiping)
+        {
+            return;
+        }
+
+        int travel = (int)(PhoneScreenSize.Height * 0.16f) * Math.Sign(wheelDelta);
+        var start = phonePoint;
+        var end = new Point(
+            Math.Clamp(start.X + (horizontal ? travel : 0), 4, Math.Max(4, PhoneScreenSize.Width - 5)),
+            Math.Clamp(start.Y + (horizontal ? 0 : travel), 4, Math.Max(4, PhoneScreenSize.Height - 5)));
+
+        SendDirectTouch(InputMapperEngine.TwoFingerFirstId, start, down: true);
+        for (int s = 1; s <= 5; s++)
+        {
+            await Task.Delay(10);
+            var mid = new Point(
+                start.X + (end.X - start.X) * s / 5,
+                start.Y + (end.Y - start.Y) * s / 5);
+            SendDirectTouch(InputMapperEngine.TwoFingerFirstId, mid, down: true);
+        }
+
+        SendDirectTouch(InputMapperEngine.TwoFingerFirstId, Point.Empty, down: false);
+    }
+
+    public async Task PinchZoomOnPhoneAsync(Point centerPhonePoint, bool zoomIn, CancellationToken ct = default)
+    {
+        if (_swiping || _channel is not { Connected: true } || PhoneScreenSize.IsEmpty)
+        {
+            return;
+        }
+
+        _swiping = true;
+        try
+        {
+            int minSpan = Math.Max(36, Math.Min(PhoneScreenSize.Width, PhoneScreenSize.Height) / 14);
+            int maxSpan = Math.Max(minSpan + 60, Math.Min(PhoneScreenSize.Width, PhoneScreenSize.Height) / 4);
+            int fromSpan = zoomIn ? minSpan : maxSpan;
+            int toSpan = zoomIn ? maxSpan : minSpan;
+
+            const int steps = 8;
+            for (int i = 0; i <= steps; i++)
+            {
+                if (i > 0)
+                {
+                    await Task.Delay(12, ct);
+                }
+
+                int span = fromSpan + (toSpan - fromSpan) * i / steps;
+                int offset = (int)(span * 0.707f);
+                var p1 = new Point(
+                    Math.Clamp(centerPhonePoint.X - offset, 2, PhoneScreenSize.Width - 3),
+                    Math.Clamp(centerPhonePoint.Y - offset, 2, PhoneScreenSize.Height - 3));
+                var p2 = new Point(
+                    Math.Clamp(centerPhonePoint.X + offset, 2, PhoneScreenSize.Width - 3),
+                    Math.Clamp(centerPhonePoint.Y + offset, 2, PhoneScreenSize.Height - 3));
+
+                SendDirectTouch(InputMapperEngine.TwoFingerFirstId, p1, down: true);
+                SendDirectTouch(InputMapperEngine.TwoFingerSecondId, p2, down: true);
+            }
+        }
+        catch
+        {
+        }
+        finally
+        {
+            try
+            {
+                SendDirectTouch(InputMapperEngine.TwoFingerSecondId, Point.Empty, down: false);
+                SendDirectTouch(InputMapperEngine.TwoFingerFirstId, Point.Empty, down: false);
+            }
+            catch
+            {
+                ReleaseAllInputs();
+            }
+
+            _swiping = false;
+        }
+    }
+
+    public async Task<string> CaptureQuickScreenshotAsync(CancellationToken ct = default)
+    {
+        string serial = _connectedSerial.Length > 0
+            ? _connectedSerial
+            : await _adb.GetSingleUsbDeviceAsync(ct);
+        string saved = await _deviceTools.CaptureScreenshotAsync(serial, ct);
+        StatusChanged?.Invoke("截图已保存：" + saved);
+        return saved;
+    }
+
+    public async Task HandleDroppedFilesAsync(IReadOnlyList<string> paths, CancellationToken ct = default)
+    {
+        var files = paths.Where(File.Exists).ToArray();
+        if (files.Length == 0)
+        {
+            return;
+        }
+
+        string serial = _connectedSerial.Length > 0
+            ? _connectedSerial
+            : await _adb.GetSingleUsbDeviceAsync(ct);
+
+        var apks = files.Where(f => string.Equals(Path.GetExtension(f), ".apk", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var regular = files.Except(apks, StringComparer.OrdinalIgnoreCase).ToArray();
+
+        foreach (string apk in apks)
+        {
+            string name = Path.GetFileName(apk);
+            StatusChanged?.Invoke($"正在安装 APK：{name} …");
+            await _deviceTools.InstallApkAsync(serial, apk, ct);
+            StatusChanged?.Invoke($"APK 安装成功：{name}");
+        }
+
+        if (regular.Length > 0)
+        {
+            var uploaded = await _deviceTools.PushDroppedFilesAsync(
+                serial,
+                regular,
+                "/sdcard/Download",
+                (idx, total, name) => StatusChanged?.Invoke($"正在传输到手机 ({idx}/{total})：{name} …"),
+                ct);
+            StatusChanged?.Invoke(uploaded.Count == 1
+                ? $"已传至手机 Download：{Path.GetFileName(uploaded[0])}"
+                : $"已将 {uploaded.Count} 个文件传至手机 /sdcard/Download");
+        }
     }
 
     public async Task EnsureSessionAsync(CancellationToken ct = default)
@@ -322,7 +671,7 @@ internal sealed class WorkbenchController : IAsyncDisposable
             var copy = new Bitmap(image);
             PhoneScreenSize = copy.Size;
             StaticFrameUpdated?.Invoke(IsStreaming ? null : copy);
-            StatusChanged?.Invoke($"画面 {PhoneScreenSize.Width}×{PhoneScreenSize.Height} · 拖动放置标记，半径和灵敏度在右侧编辑。");
+            StatusChanged?.Invoke($"画面 {PhoneScreenSize.Width}×{PhoneScreenSize.Height} · 点击“连接”开启模拟器实时音画串流。");
             return true;
         }
         catch (Exception e) when (e is not OperationCanceledException)
@@ -375,8 +724,9 @@ internal sealed class WorkbenchController : IAsyncDisposable
 
             _channel = channel;
             _channel.Disconnected += OnChannelDisconnected;
+            _channel.ClipboardReceived += OnChannelClipboardReceived;
 
-            _video = await _videoFactory.StartAsync(_connectedSerial, PhoneScreenSize, token);
+            _video = await _videoFactory.StartAsync(_connectedSerial, PhoneScreenSize, Settings.ToStreamOptions(), token);
             if (_closing || token.IsCancellationRequested)
             {
                 await StopStreamAsync();
@@ -386,7 +736,9 @@ internal sealed class WorkbenchController : IAsyncDisposable
             _video.OrientationDetected += _ => OrientationChanged?.Invoke();
             StaticFrameUpdated?.Invoke(null);
             VideoAttached?.Invoke();
-            StatusChanged?.Invoke("实时串流已连接 · F8 捕获/释放键鼠 · 编辑按键独立呼出 · 双指上滑退出挂机遮罩");
+
+            string audioBadge = Settings.AudioEnabled ? "声音已开启" : "已静音";
+            StatusChanged?.Invoke($"模拟器已连接 ({Settings.MaxFps}FPS · {audioBadge}) · 右键返回 · 滚轮滑动 · F8 游玩");
         }
         catch (Exception)
         {
@@ -424,12 +776,15 @@ internal sealed class WorkbenchController : IAsyncDisposable
             return false;
         }
 
-        // Hardware texture dimensions may be padded (e.g. 1088 for a 1080-wide screen).
-        // Swap exact device coordinates while preserving all saved mapping ratios.
-        ExitPlayModeIfActive();
+        // Keep Play mode seamless or safely release in-flight fingers and re-anchor crosshair center
+        bool wasPlaying = Mode == WorkbenchMode.Play;
+        ReleaseAllInputs();
+        InputEngine.ResetAimAnchorOnOrientationChange();
+
         PhoneScreenSize = new Size(PhoneScreenSize.Height, PhoneScreenSize.Width);
         ViewportChanged?.Invoke();
-        StatusChanged?.Invoke((orientation == 1 ? "已切换横屏" : "已切换竖屏") + " · 画面与触控已同步 · F8 开始游玩");
+        StatusChanged?.Invoke((orientation == 1 ? "已切换横屏" : "已切换竖屏") +
+                              (wasPlaying ? " · 准星与触控已同步适应新方向" : " · 画面与触控已同步 · F8 开始游玩"));
         return true;
     }
 
@@ -523,12 +878,13 @@ internal sealed class WorkbenchController : IAsyncDisposable
         await StopStreamAsync();
         if (!_closing)
         {
-            StatusChanged?.Invoke("串流已断开，触点和键鼠已释放。点击“连接画面”重试。" + reason);
+            StatusChanged?.Invoke("串流已断开，触点和键鼠已释放。点击“连接”重试。" + reason);
         }
     }
 
     public async Task StopStreamAsync()
     {
+        AutoSaveIfDirty();
         ReleaseAllInputs();
         if (Mode == WorkbenchMode.Play)
         {
@@ -540,6 +896,7 @@ internal sealed class WorkbenchController : IAsyncDisposable
         if (_channel != null)
         {
             _channel.Disconnected -= OnChannelDisconnected;
+            _channel.ClipboardReceived -= OnChannelClipboardReceived;
             _channel = null;
             if (_connectedSerial.Length > 0)
             {
@@ -592,13 +949,29 @@ internal sealed class WorkbenchController : IAsyncDisposable
 
     internal void AttachChannelForTesting(IControlChannel channel, Size screenSize)
     {
+        if (_channel != null)
+        {
+            _channel.ClipboardReceived -= OnChannelClipboardReceived;
+        }
+
         _channel = channel;
+        _channel.ClipboardReceived += OnChannelClipboardReceived;
         PhoneScreenSize = screenSize;
     }
 
     private void OnChannelDisconnected(string reason)
     {
         // Health check / UI timer picks up disconnected state cleanly on UI thread.
+    }
+
+    private void OnChannelClipboardReceived(string text)
+    {
+        if (!Settings.SyncClipboardFromPhone || string.IsNullOrEmpty(text) || text == _lastSentClipboard)
+        {
+            return;
+        }
+
+        PhoneClipboardReceived?.Invoke(text);
     }
 
     private void TryWriteStreamLog(string text)

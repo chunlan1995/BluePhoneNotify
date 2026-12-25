@@ -43,6 +43,28 @@ internal enum MappingTargetKind
     Touch = 2
 }
 
+internal enum TouchBindingKind
+{
+    Tap = 0,
+    TurboTap = 1,
+    Swipe = 2,
+    FreeLook = 3,
+    FollowAimTap = 4
+}
+
+internal enum CameraControlMode
+{
+    Disabled = 0,
+    FpsLocked = 1,
+    HoldKey = 2
+}
+
+internal enum FreeCursorTriggerMode
+{
+    Toggle = 0,
+    Hold = 1
+}
+
 internal enum TouchAction : byte
 {
     Down = 0,

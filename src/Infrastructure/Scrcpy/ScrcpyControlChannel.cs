@@ -1,5 +1,7 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net.Sockets;
+using System.Text;
 using System.Threading.Channels;
 using PhoneNotify.Domain;
 using PhoneNotify.Infrastructure.Adb;
@@ -11,8 +13,10 @@ internal sealed class ScrcpyControlChannel : IControlChannel
 {
     private const string RemoteServerJar = "/data/local/tmp/phonenotify-control.jar";
     private const int DropMoveThreshold = 128;
+    private const int MaxBatchItems = 64;
+    private const int MaxDeviceClipboardPayloadBytes = 1024 * 1024;
 
-    private readonly record struct WriteItem(byte[] Payload, TaskCompletionSource? Completion);
+    internal readonly record struct WriteItem(byte[] Payload, TaskCompletionSource? Completion);
 
     private readonly IAdbClient _adb;
     private readonly Channel<WriteItem> _outgoing = Channel.CreateUnbounded<WriteItem>(
@@ -32,6 +36,7 @@ internal sealed class ScrcpyControlChannel : IControlChannel
     public string Serial { get; private set; } = "";
     public bool Connected => Volatile.Read(ref _connected) == 1 && Volatile.Read(ref _disposed) == 0;
     public event Action<string>? Disconnected;
+    public event Action<string>? ClipboardReceived;
 
     public ScrcpyControlChannel(IAdbClient adb)
     {
@@ -62,7 +67,7 @@ internal sealed class ScrcpyControlChannel : IControlChannel
             string serverCmd =
                 $"CLASSPATH={RemoteServerJar} app_process / com.genymobile.scrcpy.Server 5.0.1 " +
                 $"scid={scid} video=false audio=false control=true tunnel_forward=true " +
-                $"send_device_meta=false send_dummy_byte=true clipboard_autosync=false " +
+                $"send_device_meta=false send_dummy_byte=true clipboard_autosync=true " +
                 $"power_on=false stay_awake={(stayAwake ? "true" : "false")} keep_active=true";
 
             _serverProcess = _adb.StartProcess("-s", serial, "shell", serverCmd);
@@ -123,14 +128,50 @@ internal sealed class ScrcpyControlChannel : IControlChannel
             return;
         }
 
-        byte[] packet = ScrcpyPacketEncoder.Touch(pointerId, action, point.X, point.Y, screenSize.Width, screenSize.Height);
-        Interlocked.Increment(ref _pendingWrites);
-        if (!_outgoing.Writer.TryWrite(new WriteItem(packet, null)))
+        EnqueuePacket(ScrcpyPacketEncoder.Touch(pointerId, action, point.X, point.Y, screenSize.Width, screenSize.Height));
+    }
+
+    public void SendKeycode(int keycode, TouchAction action, int metaState = 0, int repeat = 0) =>
+        EnqueuePacket(ScrcpyPacketEncoder.Keycode(action, keycode, repeat, metaState));
+
+    public void SendKeyTap(int keycode, int metaState = 0)
+    {
+        EnqueuePacket(ScrcpyPacketEncoder.Keycode(TouchAction.Down, keycode, 0, metaState));
+        EnqueuePacket(ScrcpyPacketEncoder.Keycode(TouchAction.Up, keycode, 0, metaState));
+    }
+
+    public void SendText(string text)
+    {
+        foreach (byte[] chunk in ScrcpyPacketEncoder.TextChunks(text))
         {
-            Interlocked.Decrement(ref _pendingWrites);
-            throw new IOException("触控连接已断开");
+            EnqueuePacket(chunk);
         }
     }
+
+    public void SendScroll(Point point, Size screenSize, float hScroll, float vScroll) =>
+        EnqueuePacket(ScrcpyPacketEncoder.Scroll(point.X, point.Y, screenSize.Width, screenSize.Height, hScroll, vScroll));
+
+    public void SendBackOrScreenOn()
+    {
+        EnqueuePacket(ScrcpyPacketEncoder.BackOrScreenOn(TouchAction.Down));
+        EnqueuePacket(ScrcpyPacketEncoder.BackOrScreenOn(TouchAction.Up));
+    }
+
+    public void ExpandNotifications() => EnqueuePacket(ScrcpyPacketEncoder.ExpandNotificationPanel());
+
+    public void ExpandQuickSettings() => EnqueuePacket(ScrcpyPacketEncoder.ExpandSettingsPanel());
+
+    public void CollapsePanels() => EnqueuePacket(ScrcpyPacketEncoder.CollapsePanels());
+
+    public void RequestClipboard(ScrcpyCopyKey copyKey = ScrcpyCopyKey.None) =>
+        EnqueuePacket(ScrcpyPacketEncoder.GetClipboard(copyKey));
+
+    public void SetClipboard(string text, bool paste) =>
+        EnqueuePacket(ScrcpyPacketEncoder.SetClipboard(text, paste));
+
+    public void RotateDevice() => EnqueuePacket(ScrcpyPacketEncoder.RotateDevice());
+
+    public void ResetVideo() => EnqueuePacket(ScrcpyPacketEncoder.ResetVideo());
 
     public async Task SetDisplayPowerAsync(bool on, CancellationToken ct = default)
     {
@@ -153,6 +194,132 @@ internal sealed class ScrcpyControlChannel : IControlChannel
         await tcs.Task.ConfigureAwait(false);
     }
 
+    internal static async Task<bool> ReadSingleDeviceMessageAsync(
+        Stream stream,
+        Action<string>? onClipboard,
+        CancellationToken ct = default)
+    {
+        var typeBuf = new byte[1];
+        int read = await stream.ReadAsync(typeBuf, ct).ConfigureAwait(false);
+        if (read <= 0)
+        {
+            return false;
+        }
+
+        switch (typeBuf[0])
+        {
+            case ScrcpyPacketEncoder.DeviceMsgClipboard:
+            {
+                var lenBuf = new byte[4];
+                await stream.ReadExactlyAsync(lenBuf, ct).ConfigureAwait(false);
+                int length = BinaryPrimitives.ReadInt32BigEndian(lenBuf);
+                if (length < 0 || length > MaxDeviceClipboardPayloadBytes)
+                {
+                    throw new IOException($"无效的剪贴板消息长度：{length}");
+                }
+
+                if (length == 0)
+                {
+                    onClipboard?.Invoke("");
+                    return true;
+                }
+
+                var payload = new byte[length];
+                await stream.ReadExactlyAsync(payload, ct).ConfigureAwait(false);
+                string text = Encoding.UTF8.GetString(payload);
+                onClipboard?.Invoke(text);
+                return true;
+            }
+            case ScrcpyPacketEncoder.DeviceMsgAckClipboard:
+            {
+                var seqBuf = new byte[8];
+                await stream.ReadExactlyAsync(seqBuf, ct).ConfigureAwait(false);
+                return true;
+            }
+            case ScrcpyPacketEncoder.DeviceMsgUhidOutput:
+            {
+                var header = new byte[4];
+                await stream.ReadExactlyAsync(header, ct).ConfigureAwait(false);
+                int size = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(2));
+                if (size > 0)
+                {
+                    var skip = new byte[size];
+                    await stream.ReadExactlyAsync(skip, ct).ConfigureAwait(false);
+                }
+
+                return true;
+            }
+            default:
+                // Unknown device message framing cannot be skipped safely; close stream cleanly.
+                return false;
+        }
+    }
+
+    private void EnqueuePacket(byte[] packet)
+    {
+        if (!Connected)
+        {
+            throw new IOException("触控连接已断开");
+        }
+
+        Interlocked.Increment(ref _pendingWrites);
+        if (!_outgoing.Writer.TryWrite(new WriteItem(packet, null)))
+        {
+            Interlocked.Decrement(ref _pendingWrites);
+            throw new IOException("触控连接已断开");
+        }
+    }
+
+    /// <summary>
+    /// Coalesces consecutive TouchAction.Move packets for the same pointerId within a pending write burst
+    /// so high-rate (500-1000Hz) mouse movements never queue stale positions behind ADB USB multiplex jitter.
+    /// Down, Up, and all non-touch control messages preserve strict ordering and are never dropped.
+    /// </summary>
+    internal static List<WriteItem> CoalesceWriteBatch(IReadOnlyList<WriteItem> rawBatch)
+    {
+        if (rawBatch.Count <= 1)
+        {
+            return [.. rawBatch];
+        }
+
+        var result = new List<WriteItem>(rawBatch.Count);
+        var activeMoveIndexByPointer = new Dictionary<long, int>();
+
+        foreach (var item in rawBatch)
+        {
+            byte[] p = item.Payload;
+            if (item.Completion == null &&
+                p.Length == 32 &&
+                p[0] == ScrcpyPacketEncoder.TypeInjectTouchEvent)
+            {
+                byte action = p[1];
+                long pointerId = BinaryPrimitives.ReadInt64BigEndian(p.AsSpan(2));
+
+                if (action == (byte)TouchAction.Move)
+                {
+                    if (activeMoveIndexByPointer.TryGetValue(pointerId, out int prevIdx))
+                    {
+                        result[prevIdx] = item;
+                        continue;
+                    }
+
+                    activeMoveIndexByPointer[pointerId] = result.Count;
+                    result.Add(item);
+                    continue;
+                }
+
+                // Touch Down or Up acts as a barrier for that pointerId
+                activeMoveIndexByPointer.Remove(pointerId);
+                result.Add(item);
+                continue;
+            }
+
+            result.Add(item);
+        }
+
+        return result;
+    }
+
     private async Task WriteLoopAsync(CancellationToken ct)
     {
         try
@@ -164,18 +331,58 @@ internal sealed class ScrcpyControlChannel : IControlChannel
                 return;
             }
 
-            await foreach (var item in _outgoing.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            var rawBatch = new List<WriteItem>(MaxBatchItems);
+            byte[] sendBuffer = new byte[8192];
+
+            while (await _outgoing.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
             {
-                Interlocked.Decrement(ref _pendingWrites);
+                rawBatch.Clear();
+                while (rawBatch.Count < MaxBatchItems && _outgoing.Reader.TryRead(out var item))
+                {
+                    Interlocked.Decrement(ref _pendingWrites);
+                    rawBatch.Add(item);
+                }
+
+                if (rawBatch.Count == 0)
+                {
+                    continue;
+                }
+
+                var coalesced = CoalesceWriteBatch(rawBatch);
+                int totalBytes = 0;
+                foreach (var entry in coalesced)
+                {
+                    totalBytes += entry.Payload.Length;
+                }
+
+                if (sendBuffer.Length < totalBytes)
+                {
+                    sendBuffer = new byte[Math.Max(totalBytes, sendBuffer.Length * 2)];
+                }
+
+                int offset = 0;
+                foreach (var entry in coalesced)
+                {
+                    Buffer.BlockCopy(entry.Payload, 0, sendBuffer, offset, entry.Payload.Length);
+                    offset += entry.Payload.Length;
+                }
+
                 try
                 {
-                    await stream.WriteAsync(item.Payload, ct).ConfigureAwait(false);
-                    item.Completion?.TrySetResult();
+                    await stream.WriteAsync(sendBuffer.AsMemory(0, totalBytes), ct).ConfigureAwait(false);
+                    foreach (var entry in rawBatch)
+                    {
+                        entry.Completion?.TrySetResult();
+                    }
                 }
                 catch (Exception e) when (e is IOException or SocketException or ObjectDisposedException or InvalidOperationException)
                 {
                     var wrapped = new IOException("触控连接已断开", e);
-                    item.Completion?.TrySetException(wrapped);
+                    foreach (var entry in rawBatch)
+                    {
+                        entry.Completion?.TrySetException(wrapped);
+                    }
+
                     MarkDisconnected("触控连接已断开");
                     FailPendingWrites(wrapped);
                     return;
@@ -203,11 +410,17 @@ internal sealed class ScrcpyControlChannel : IControlChannel
                 return;
             }
 
-            var buffer = new byte[256];
             while (!ct.IsCancellationRequested)
             {
-                int read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
-                if (read <= 0)
+                bool keepGoing = await ReadSingleDeviceMessageAsync(
+                    stream,
+                    text =>
+                    {
+                        try { ClipboardReceived?.Invoke(text); } catch { }
+                    },
+                    ct).ConfigureAwait(false);
+
+                if (!keepGoing)
                 {
                     break;
                 }

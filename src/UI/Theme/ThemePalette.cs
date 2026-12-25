@@ -1,4 +1,5 @@
 using System.Drawing.Drawing2D;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using PhoneNotify.Infrastructure.Native;
 
@@ -6,44 +7,51 @@ namespace PhoneNotify.UI.Theme;
 
 internal static class ThemePalette
 {
-    // Layered Fluent Dark neutrals
-    public static readonly Color Sidebar = Color.FromArgb(23, 24, 28);
-    public static readonly Color Background = Color.FromArgb(30, 32, 37);
-    public static readonly Color Surface = Color.FromArgb(39, 42, 49);
-    public static readonly Color SurfaceElevated = Color.FromArgb(46, 50, 59);
-    public static readonly Color Hover = Color.FromArgb(52, 57, 68);
-    public static readonly Color Pressed = Color.FromArgb(62, 68, 82);
-    public static readonly Color Border = Color.FromArgb(56, 61, 74);
-    public static readonly Color Divider = Color.FromArgb(43, 46, 55);
+    // Calibrated Obsidian Carbon & Sapphire Studio dark palette
+    public static readonly Color ViewportBackdrop = Color.FromArgb(11, 13, 18);
+    public static readonly Color Sidebar = Color.FromArgb(18, 21, 28);
+    public static readonly Color Background = Color.FromArgb(24, 27, 35);
+    public static readonly Color Surface = Color.FromArgb(32, 37, 48);
+    public static readonly Color SurfaceElevated = Color.FromArgb(40, 46, 60);
+    public static readonly Color Hover = Color.FromArgb(48, 55, 72);
+    public static readonly Color Pressed = Color.FromArgb(58, 66, 86);
+    public static readonly Color Border = Color.FromArgb(56, 65, 84);
+    public static readonly Color BorderSubtle = Color.FromArgb(44, 50, 65);
+    public static readonly Color Divider = Color.FromArgb(38, 43, 56);
 
     // Typography
-    public static readonly Color Text = Color.FromArgb(242, 244, 248);
-    public static readonly Color TextSecondary = Color.FromArgb(196, 202, 214);
-    public static readonly Color Muted = Color.FromArgb(142, 150, 166);
+    public static readonly Color Text = Color.FromArgb(244, 247, 252);
+    public static readonly Color TextSecondary = Color.FromArgb(196, 204, 220);
+    public static readonly Color Muted = Color.FromArgb(136, 146, 168);
 
-    // Accent & Semantic states
-    public static readonly Color Accent = Color.FromArgb(79, 140, 255);
-    public static readonly Color AccentHover = Color.FromArgb(104, 158, 255);
-    public static readonly Color AccentPressed = Color.FromArgb(59, 116, 224);
-    public static readonly Color AccentSoft = Color.FromArgb(36, 48, 72);
+    // Electric Sapphire Accent & Gradients
+    public static readonly Color Accent = Color.FromArgb(59, 130, 246);
+    public static readonly Color AccentGradientBottom = Color.FromArgb(37, 99, 235);
+    public static readonly Color AccentHover = Color.FromArgb(82, 148, 255);
+    public static readonly Color AccentPressed = Color.FromArgb(29, 78, 216);
+    public static readonly Color AccentSoft = Color.FromArgb(30, 47, 78);
+    public static readonly Color AccentGlow = Color.FromArgb(96, 165, 250);
 
     // Message bubbles
-    public static readonly Color SentBubble = Color.FromArgb(34, 47, 68);
-    public static readonly Color SentBubbleBorder = Color.FromArgb(53, 75, 110);
-    public static readonly Color ReceivedBubble = Color.FromArgb(39, 42, 49);
+    public static readonly Color SentBubble = Color.FromArgb(28, 45, 74);
+    public static readonly Color SentBubbleBorder = Color.FromArgb(54, 84, 134);
+    public static readonly Color ReceivedBubble = Color.FromArgb(32, 37, 48);
 
-    // Status indicators
-    public static readonly Color Success = Color.FromArgb(63, 185, 80);
-    public static readonly Color Warning = Color.FromArgb(227, 179, 65);
-    public static readonly Color WarningSurface = Color.FromArgb(54, 45, 28);
-    public static readonly Color WarningBorder = Color.FromArgb(110, 88, 40);
-    public static readonly Color Danger = Color.FromArgb(248, 81, 73);
+    // Semantic indicators
+    public static readonly Color Success = Color.FromArgb(52, 211, 153);
+    public static readonly Color SuccessSoft = Color.FromArgb(22, 54, 46);
+    public static readonly Color Warning = Color.FromArgb(251, 191, 36);
+    public static readonly Color WarningSurface = Color.FromArgb(54, 44, 24);
+    public static readonly Color WarningBorder = Color.FromArgb(120, 92, 36);
+    public static readonly Color Danger = Color.FromArgb(248, 113, 113);
+    public static readonly Color DangerSoft = Color.FromArgb(62, 30, 36);
 }
 
 internal static class Typography
 {
     private const string Family = "Microsoft YaHei UI";
 
+    public static readonly Font Badge = new(Family, 8f, FontStyle.Bold);
     public static readonly Font Caption = new(Family, 8.5f);
     public static readonly Font Small = new(Family, 9f);
     public static readonly Font SmallBold = new(Family, 9f, FontStyle.Bold);
@@ -51,11 +59,72 @@ internal static class Typography
     public static readonly Font BodyBold = new(Family, 9.75f, FontStyle.Bold);
     public static readonly Font CardBody = new(Family, 10.5f);
     public static readonly Font CardHeading = new(Family, 10.5f, FontStyle.Bold);
-    public static readonly Font MetricValue = new(Family, 11.5f, FontStyle.Bold);
-    public static readonly Font SectionTitle = new(Family, 12.5f, FontStyle.Bold);
-    public static readonly Font Brand = new(Family, 13.5f, FontStyle.Bold);
-    public static readonly Font ToolbarTitle = new(Family, 14.5f, FontStyle.Bold);
-    public static readonly Font PageTitle = new(Family, 18f, FontStyle.Bold);
+    public static readonly Font MetricValue = new(Family, 12f, FontStyle.Bold);
+    public static readonly Font SectionTitle = new(Family, 12f, FontStyle.Bold);
+    public static readonly Font Brand = new(Family, 13f, FontStyle.Bold);
+    public static readonly Font ToolbarTitle = new(Family, 14f, FontStyle.Bold);
+    public static readonly Font PageTitle = new(Family, 17.5f, FontStyle.Bold);
+}
+
+internal static class BrandVisuals
+{
+    private static Icon? _cachedAppIcon;
+
+    public static Icon AppIcon
+    {
+        get
+        {
+            if (_cachedAppIcon != null)
+            {
+                return _cachedAppIcon;
+            }
+
+            try
+            {
+                using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("app.ico");
+                if (stream != null)
+                {
+                    _cachedAppIcon = new Icon(stream);
+                    return _cachedAppIcon;
+                }
+            }
+            catch
+            {
+            }
+
+            _cachedAppIcon = SystemIcons.Application;
+            return _cachedAppIcon;
+        }
+    }
+
+    public static void DrawEmblem(Graphics g, RectangleF bounds)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float r = bounds.Width * 0.26f;
+        using var bgPath = ThemeApplier.CreateRoundedRect(bounds, r);
+        using var bgBrush = new LinearGradientBrush(
+            bounds,
+            Color.FromArgb(38, 62, 112),
+            Color.FromArgb(19, 28, 52),
+            LinearGradientMode.ForwardDiagonal);
+        g.FillPath(bgBrush, bgPath);
+
+        using var borderPen = new Pen(ThemePalette.Accent, Math.Max(1f, bounds.Width * 0.055f));
+        g.DrawPath(borderPen, bgPath);
+
+        float pw = bounds.Width * 0.44f;
+        float ph = bounds.Height * 0.62f;
+        var phoneRect = new RectangleF(bounds.X + (bounds.Width - pw) / 2f, bounds.Y + (bounds.Height - ph) / 2f, pw, ph);
+        using var phonePath = ThemeApplier.CreateRoundedRect(phoneRect, bounds.Width * 0.09f);
+        using var phoneBrush = new LinearGradientBrush(phoneRect, ThemePalette.AccentHover, ThemePalette.AccentGradientBottom, LinearGradientMode.Vertical);
+        g.FillPath(phoneBrush, phonePath);
+
+        float cx = bounds.X + bounds.Width / 2f;
+        float cy = bounds.Y + bounds.Height / 2f;
+        float cr = bounds.Width * 0.115f;
+        using var ringPen = new Pen(Color.White, Math.Max(1f, bounds.Width * 0.05f));
+        g.DrawEllipse(ringPen, cx - cr, cy - cr, cr * 2f, cr * 2f);
+    }
 }
 
 internal static class ThemeApplier
@@ -65,9 +134,9 @@ internal static class ThemeApplier
     public static bool ApplyCaption(Form form)
     {
         int dark = 1;
-        // COLORREF is 0x00BBGGRR matching ThemePalette.Background (#1E2025)
-        int background = 0x0025201E;
-        int foreground = 0x00F8F4F2;
+        // COLORREF is 0x00BBGGRR matching ThemePalette.Sidebar (#12151C -> 0x001C1512)
+        int background = (ThemePalette.Sidebar.B << 16) | (ThemePalette.Sidebar.G << 8) | ThemePalette.Sidebar.R;
+        int foreground = (ThemePalette.Text.B << 16) | (ThemePalette.Text.G << 8) | ThemePalette.Text.R;
         NativeMethods.DwmSetWindowAttribute(form.Handle, NativeMethods.DwmwaUseImmersiveDarkMode, ref dark, sizeof(int));
         bool bgOk = NativeMethods.DwmSetWindowAttribute(form.Handle, NativeMethods.DwmwaCaptionColor, ref background, sizeof(int)) == 0;
         bool fgOk = NativeMethods.DwmSetWindowAttribute(form.Handle, NativeMethods.DwmwaTextColor, ref foreground, sizeof(int)) == 0;
@@ -169,12 +238,14 @@ internal static class ThemeApplier
     private sealed class DarkMenuColorTable : ProfessionalColorTable
     {
         public override Color MenuItemSelected => ThemePalette.Hover;
-        public override Color MenuItemBorder => ThemePalette.Border;
+        public override Color MenuItemBorder => ThemePalette.Accent;
         public override Color ToolStripDropDownBackground => ThemePalette.SurfaceElevated;
         public override Color ImageMarginGradientBegin => ThemePalette.SurfaceElevated;
         public override Color ImageMarginGradientMiddle => ThemePalette.SurfaceElevated;
         public override Color ImageMarginGradientEnd => ThemePalette.SurfaceElevated;
         public override Color MenuBorder => ThemePalette.Border;
+        public override Color SeparatorDark => ThemePalette.Divider;
+        public override Color SeparatorLight => ThemePalette.Divider;
     }
 }
 

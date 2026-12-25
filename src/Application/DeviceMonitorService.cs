@@ -100,7 +100,7 @@ internal sealed class DeviceMonitorService : IAsyncDisposable
         await RefreshPhysicalScreenAsync(current, ct).ConfigureAwait(false);
     }
 
-    public async Task<List<string>> StopAndRestoreAsync()
+    public async Task<List<string>> StopAndRestoreAsync(CancellationToken ct = default)
     {
         if (_cts != null)
         {
@@ -117,14 +117,14 @@ internal sealed class DeviceMonitorService : IAsyncDisposable
         {
             try
             {
-                await _loopTask.ConfigureAwait(false);
+                await _loopTask.WaitAsync(ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
             }
         }
 
-        return await _screenService.RestoreAllAsync().ConfigureAwait(false);
+        return await _screenService.RestoreAllAsync(ct).ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()

@@ -13,6 +13,7 @@ internal sealed class GameProfileStore
 
     private static readonly (string Id, string DefaultDisplayName, bool DefaultFps)[] BuiltInProfiles =
     [
+        ("default", "Default 默认", true),
         ("arena", "FPS 默认", true),
         ("maplestory", "通用默认", false)
     ];
@@ -63,16 +64,41 @@ internal sealed class GameProfileStore
 
     public GameProfile Load(GameProfileDescriptor descriptor)
     {
-        if (!File.Exists(descriptor.FilePath))
+        string targetPath = descriptor.FilePath;
+        if (!File.Exists(targetPath) && string.Equals(descriptor.Id, "default", StringComparison.OrdinalIgnoreCase))
+        {
+            // Seed initial Default profile from user's existing mapping-arena.json if present
+            string legacyArena = GetPath("arena");
+            if (File.Exists(legacyArena))
+            {
+                targetPath = legacyArena;
+            }
+        }
+
+        if (!File.Exists(targetPath))
         {
             return GameProfile.CreateDefault(descriptor.DefaultFps, descriptor.DisplayName);
         }
 
-        var loaded = JsonSerializer.Deserialize<GameProfile>(File.ReadAllText(descriptor.FilePath))
+        var loaded = JsonSerializer.Deserialize<GameProfile>(File.ReadAllText(targetPath))
             ?? throw new IOException("配置文件为空。");
         loaded.Validate();
-        loaded.DisplayName ??= descriptor.DisplayName;
+        loaded.DisplayName = targetPath == descriptor.FilePath
+            ? (loaded.DisplayName ?? descriptor.DisplayName)
+            : descriptor.DisplayName;
         return loaded;
+    }
+
+    public GameProfileDescriptor SaveAsDefault(GameProfile profile)
+    {
+        var copy = profile.Clone();
+        string defaultPath = GetPath("default");
+        string displayName = TryReadDisplayName(defaultPath) ?? "Default 默认";
+        copy.DisplayName = displayName;
+
+        var descriptor = new GameProfileDescriptor("default", displayName, defaultPath, copy.Fps);
+        Save(descriptor, copy);
+        return descriptor;
     }
 
     public void Save(GameProfileDescriptor descriptor, GameProfile profile)
