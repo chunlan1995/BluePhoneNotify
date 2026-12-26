@@ -112,8 +112,8 @@ internal sealed class GameProfile
 
     // Movement joystick settings
     public bool WheelEnabled { get; set; } = true;
-    public float WheelX { get; set; } = 0.16f;
-    public float WheelY { get; set; } = 0.76f;
+    public float WheelX { get; set; } = 0.19796954f;
+    public float WheelY { get; set; } = 0.7457627f;
     public float Radius { get; set; } = 0.08f;
     public Keys WheelUpKey { get; set; } = Keys.W;
     public Keys WheelDownKey { get; set; } = Keys.S;
@@ -125,8 +125,8 @@ internal sealed class GameProfile
     public float WheelWalkMultiplier { get; set; } = 0.50f;
 
     // Camera look settings
-    public float AimX { get; set; } = 0.65f;
-    public float AimY { get; set; } = 0.45f;
+    public float AimX { get; set; } = 0.7116048f;
+    public float AimY { get; set; } = 0.3637138f;
     public float Sensitivity { get; set; } = 1f;
     public float VerticalSensitivity { get; set; } = 1f;
     public float LookRange { get; set; } = 0.2f;
@@ -136,12 +136,25 @@ internal sealed class GameProfile
 
     public static List<TouchBinding> CreateDefaultBindings() =>
     [
-        new() { Name = "射击", Key = Keys.LButton, X = 0.90f, Y = 0.55f },
-        new() { Name = "瞄准", Key = Keys.RButton, X = 0.85f, Y = 0.35f },
-        new() { Name = "换弹", Key = Keys.R, X = 0.80f, Y = 0.75f },
-        new() { Name = "跳跃", Key = Keys.Space, X = 0.93f, Y = 0.80f },
-        new() { Name = "蹲伏", Key = Keys.C, X = 0.85f, Y = 0.85f },
-        new() { Name = "小眼睛", Key = Keys.V, X = 0.77f, Y = 0.26f, Kind = TouchBindingKind.FreeLook, FreeLookSensitivity = 1.0f }
+        new() { Name = "射击", Key = Keys.LButton, X = 0.71573603f, Y = 0.098870054f },
+        new() { Name = "瞄准", Key = Keys.RButton, X = 0.25126904f, Y = 0.084745765f },
+        new() { Name = "换弹", Key = Keys.R, X = 0.75507617f, Y = 0.7824859f },
+        new() { Name = "跳跃", Key = Keys.Space, X = 0.9111675f, Y = 0.7033898f },
+        new() { Name = "蹲伏", Key = Keys.C, X = 0.84010154f, Y = 0.9180791f },
+        new() { Name = "按键 6", Key = Keys.D1, X = 0.4775948f, Y = 0.9241908f, EndX = 0.62f, EndY = 0.38f },
+        new() { Name = "按键 7", Key = Keys.D2, X = 0.5833014f, Y = 0.9190801f, EndX = 0.62f, EndY = 0.38f },
+        new() { Name = "按键 8", Key = Keys.Q, X = 0.17004979f, Y = 0.42163545f, EndX = 0.62f, EndY = 0.38f },
+        new() { Name = "按键 9", Key = Keys.E, X = 0.22673306f, Y = 0.4173765f, EndX = 0.62f, EndY = 0.38f },
+        new() { Name = "按键 10", Key = Keys.ShiftKey, X = 0.8265033f, Y = 0.47359455f, EndX = 0.62f, EndY = 0.38f },
+        new() { Name = "按键 11", Key = Keys.X, X = 0.9073152f, Y = 0.8662692f, EndX = 0.62f, EndY = 0.38f },
+        new() { Name = "按键 12", Key = Keys.ControlKey, X = 0.86518574f, Y = 0.3850085f, EndX = 0.62f, EndY = 0.38f },
+        new() { Name = "按键 13", Key = Keys.T, X = 0.07315205f, Y = 0.7563884f, EndX = 0.62f, EndY = 0.38f },
+        new() { Name = "按键 14", Key = Keys.B, X = 0.21371122f, Y = 0.9173765f, EndX = 0.62f, EndY = 0.38f },
+        new() { Name = "按键 15", Key = Keys.F, X = 0.59708923f, Y = 0.60391825f, EndX = 0.62f, EndY = 0.38f },
+        new() { Name = "按键 16", Key = Keys.D4, X = 0.33971658f, Y = 0.9224872f, EndX = 0.62f, EndY = 0.38f },
+        new() { Name = "按键 17", Key = Keys.G, X = 0.65721947f, Y = 0.92163545f, EndX = 0.62f, EndY = 0.38f },
+        new() { Name = "按键 18", Key = Keys.D3, X = 0.39601687f, Y = 0.92163545f, EndX = 0.62f, EndY = 0.38f },
+        new() { Name = "按键 19", Key = Keys.Z, X = 0.91152817f, Y = 0.046848383f, EndX = 0.62f, EndY = 0.38f }
     ];
 
     public static GameProfile CreateDefault(bool fps, string? displayName = null) => new()

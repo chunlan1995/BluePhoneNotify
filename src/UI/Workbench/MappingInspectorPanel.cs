@@ -470,6 +470,31 @@ internal sealed class KeymapEditorPanel : Panel
         _keyCapture.Focus();
     }
 
+    public void SyncBindingNameInPlace(int selectedBindingIndex, TouchBinding binding)
+    {
+        _syncing = true;
+        try
+        {
+            _selectedTitle.Text = $"编辑按键：{binding.Name}";
+            if (selectedBindingIndex >= 0 && selectedBindingIndex < _bindingsList.Items.Count)
+            {
+                string prefix = binding.Kind switch
+                {
+                    TouchBindingKind.TurboTap => "⚡ ",
+                    TouchBindingKind.Swipe => "↗ ",
+                    TouchBindingKind.FreeLook => "◉ ",
+                    TouchBindingKind.FollowAimTap => "⊕ ",
+                    _ => "• "
+                };
+                _bindingsList.Items[selectedBindingIndex] = $"{prefix}{binding.Name}  [{GameProfile.FormatKeyLabel(binding.Key)}]";
+            }
+        }
+        finally
+        {
+            _syncing = false;
+        }
+    }
+
     public void SyncPositionOnly(float x, float y, float? swipeEndX = null, float? swipeEndY = null)
     {
         _syncing = true;
@@ -542,7 +567,7 @@ internal sealed class KeymapEditorPanel : Panel
                     _ => "拖动画面圆圈对准游戏按钮；点击下方按钮更换绑定键。"
                 };
 
-                if (_actionName.QueryText != binding.Name)
+                if (!_actionName.ContainsFocus && _actionName.QueryText != binding.Name)
                 {
                     _actionName.QueryText = binding.Name;
                 }

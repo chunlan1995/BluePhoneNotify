@@ -32,6 +32,7 @@ internal sealed class ScrcpyControlChannel : IControlChannel
     private int _connected;
     private int _disposed;
     private int _pendingWrites;
+    private long _clipboardSequence;
     private volatile string _lastServerError = "";
 
     public string Serial { get; private set; } = "";
@@ -213,8 +214,11 @@ internal sealed class ScrcpyControlChannel : IControlChannel
     public void RequestClipboard(ScrcpyCopyKey copyKey = ScrcpyCopyKey.None) =>
         EnqueuePacket(ScrcpyPacketEncoder.GetClipboard(copyKey));
 
-    public void SetClipboard(string text, bool paste) =>
-        EnqueuePacket(ScrcpyPacketEncoder.SetClipboard(text, paste));
+    public void SetClipboard(string text, bool paste)
+    {
+        long seq = Interlocked.Increment(ref _clipboardSequence);
+        EnqueuePacket(ScrcpyPacketEncoder.SetClipboard(text, paste, seq));
+    }
 
     public void RotateDevice() => EnqueuePacket(ScrcpyPacketEncoder.RotateDevice());
 

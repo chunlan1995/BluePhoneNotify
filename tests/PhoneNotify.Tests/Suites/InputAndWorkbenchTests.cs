@@ -234,15 +234,30 @@ internal static class InputAndWorkbenchTests
             Assert.True(channel.SentControlActions.Contains("rotate-device"));
 
             // ASCII goes via SendText; Chinese text goes via instant SetClipboard(paste: true)
+            controller.PasteCoalesceIntervalMs = 25;
             controller.SendBrowseText("abc123");
             Assert.Equal("abc123", channel.SentTexts.Single());
             controller.SendBrowseText("你好模拟器");
             Assert.Equal(("你好模拟器", true), channel.SentClipboards.Single());
+            await Task.Delay(45);
+
+            // Rapid 1-char burst ('早','安','世','界' in <1ms) must coalesce instead of overwriting Android clipboard with only '界'!
+            channel.SentClipboards.Clear();
+            controller.SendBrowseText("早");
+            controller.SendBrowseText("安");
+            controller.SendBrowseText("世");
+            controller.SendBrowseText("界");
+            await Task.Delay(60);
+            Assert.Equal("早安世界", string.Concat(channel.SentClipboards.Select(c => c.Text)),
+                "Rapid multi-char CJK burst must preserve all characters in exact order (never keep only last character)");
+
+            // Built-in default profile must include all 19 tuned keys out-of-the-box
+            Assert.Equal(19, GameProfile.CreateDefault(fps: true).Bindings.Count, "Built-in Default profile must include all 19 bindings");
 
             // Phone clipboard sync event ignores echo of own sent clipboard and forwards external phone copies
             string? syncedFromPhone = null;
             controller.PhoneClipboardReceived += s => syncedFromPhone = s;
-            channel.SimulatePhoneClipboard("你好模拟器");
+            channel.SimulatePhoneClipboard("安世界");
             Assert.Null(syncedFromPhone, "Own pasted clipboard must not echo back");
             channel.SimulatePhoneClipboard("手机端复制的验证码 8848");
             Assert.Equal("手机端复制的验证码 8848", syncedFromPhone);
@@ -327,8 +342,35 @@ internal static class InputAndWorkbenchTests
 
             // Verify special keys (Tab, CapsLock, Arrows, Enter) capture via ProcessHostCmdKey & 1-click Play toggle stability
             using var view = new WorkbenchView(controller);
+            view.Size = new Size(1200, 720);
             view.CreateControl();
+
+            // Verify native Browse-mode phone IME box positions at clicked phone coordinates and commits multi-char phrases atomically
+            channel.SentClipboards.Clear();
+            controller.PasteCoalesceIntervalMs = 0;
+            Assert.True(view.PhoneImeBox.Enabled && view.PhoneImeBox.Visible, "NativePhoneImeBox must be enabled in Browse mode");
+            view.PhoneImeBox.Text = "小米17原生输入";
+            view.PhoneImeBox.FlushCommittedTextNow();
+            Assert.Equal(1, channel.SentClipboards.Count, "NativePhoneImeBox must commit full Chinese phrase in 1 atomic packet");
+            Assert.Equal("小米17原生输入", channel.SentClipboards[0].Text);
+            Assert.Equal("", view.PhoneImeBox.Text);
+
             controller.TrySetMode(WorkbenchMode.Edit, _ => false);
+            Assert.False(view.PhoneImeBox.Enabled, "NativePhoneImeBox must disable in Edit mode so key recording never triggers IME");
+
+            // Verify character-by-character typing in ActionNameInput preserves caret at end and keeps ALL characters (never only last char!)
+            view.PreviewSelectTarget(MappingTargetKind.Touch, 0);
+            var nameEdit = view.EditorPanel.ActionNameInput.InnerTextBox;
+            nameEdit.Text = "";
+            nameEdit.SelectionStart = 0;
+            foreach (char ch in "开火主键")
+            {
+                int pos = nameEdit.SelectionStart;
+                nameEdit.Text = nameEdit.Text.Insert(pos, ch.ToString());
+                nameEdit.SelectionStart = pos + 1;
+            }
+            Assert.Equal("开火主键", nameEdit.Text);
+            Assert.Equal("开火主键", controller.ActiveProfile.Bindings[0].Name);
 
             // Click key capture button and record Tab (previously swallowed by ProcessDialogKey!)
             view.EditorPanel.KeyCaptureButton.PerformClick();

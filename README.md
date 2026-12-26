@@ -6,7 +6,7 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 
 - **启动即模拟器主工作台**：
   - **DWM 硬件零拷贝画面合成 + 超低延迟音画**：默认启用 `low-latency=1` 硬件零缓冲编码与 USB `RAW 15ms` 无损超低延迟音频流（自动抑制 Windows 11 EcoQoS 后台降频，支持 60 / 90 / 120 FPS 与 H.264 / H.265 实时切换）。
-  - **模拟器侧边快捷控制栏与日常直操**：右侧竖置快捷栏一键控制旋转、通知栏/控制中心、快速截图、MP4 录屏、物理息屏/亮屏、音量加减及 Android 三大导航键（返回 / 桌面 / 多任务）；浏览模式下支持鼠标右键返回、中键回桌面、滚轮顺滑滑动、`Ctrl+滚轮` 手机内双指缩放、电脑与手机双向剪贴板同步、`Ctrl+Shift+I` 中文速输上屏，以及将 `.apk` / 普通文件拖入画面自动安装或传输至 `/sdcard/Download`。
+  - **模拟器侧边快捷控制栏与原生输入法直打**：点击手机画面任意输入框即可直接调用电脑原生输入法（微软拼音 / 搜狗 / 微信输入法等，候选框自动跟随手机点击光标位置）流畅输入中英文与表情；内置多字短语原子合并与剪贴板节流队列，杜绝连打丢字；右侧竖置快捷栏一键控制旋转、通知栏/控制中心、快速截图、MP4 录屏、物理息屏/亮屏、音量加减及 Android 三大导航键（返回 / 桌面 / 多任务），并支持 `.apk` / 普通文件拖入画面自动安装或传输至 `/sdcard/Download`。
 - **专业手游键鼠引擎（FPS / MOBA / RPG）**：
   - **原生 `WM_INPUT` Raw Input 1:1 转向**：无系统指针加速干扰的亚像素平滑视角控制，支持 FPS 准星锁定与 RPG 按住右键转视角，内置开火垂直压枪调节。
   - **`Alt` 呼出鼠标奔跑不断触**：支持单击切换或按住 `Alt` 呼出自由鼠标（舔包、点地图、滚轮翻背包），期间仅释放视角与鼠标开火键，**`WASD` 移动轮盘保持连续奔跑不断触**；支持 `Shift` 轮盘外推锁定疾跑。
@@ -20,8 +20,8 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 ## 安装与下载
 
 前往本仓库 **Releases** 页面下载最新发布包：
-- **图形安装向导（推荐）**：`BluePhoneNotify-Setup-v2.0.0-win-x64.exe`（内置 .NET 10 运行时与投屏组件，支持自定义安装路径、桌面/开始菜单快捷方式、升级自动保留 `Data/` 数据及标准 Windows 应用卸载）。
-- **绿色便携版**：`BluePhoneNotify-Portable-v2.0.0-win-x64.zip`（解压后双击 `PhoneNotify.exe` 即可运行）。
+- **图形安装向导（推荐）**：`BluePhoneNotify-Setup-v2.0.2-win-x64.exe`（内置 .NET 10 运行时、投屏组件与 19 键 `Default 默认` 战术方案，支持自动嗅探本机已有安装/便携目录原地覆盖升级、完整保留 `Data/` 数据与键位，并提供标准 Windows 应用卸载）。
+- **绿色便携版**：`BluePhoneNotify-Portable-v2.0.2-win-x64.zip`（解压后双击 `PhoneNotify.exe` 即可运行）。
 
 ## 仓库结构
 
@@ -53,12 +53,12 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 # 2. 构建 Release 图形安装包 (Setup.exe) 与绿色便携版 (Portable.zip)
-powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version 2.0.0
+powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version 2.0.2
 ```
 
 打包产物输出至 `artifacts\release\`：
-- `BluePhoneNotify-Setup-v2.0.0-win-x64.exe`
-- `BluePhoneNotify-Portable-v2.0.0-win-x64.zip`
+- `BluePhoneNotify-Setup-v2.0.2-win-x64.exe`
+- `BluePhoneNotify-Portable-v2.0.2-win-x64.zip`
 - `SHA256SUMS.txt`
 
 ## 调试与测试命令

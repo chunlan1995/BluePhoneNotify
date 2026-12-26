@@ -23,10 +23,14 @@ internal static class NativeMethods
     public const int WmActivate = 0x0006;
     public const int WmKillFocus = 0x0008;
     public const int WmCancelMode = 0x001F;
+    public const int WmMouseActivate = 0x0021;
     public const int WmWindowPosChanged = 0x0047;
     public const int WmNcLButtonDown = 0x00A1;
     public const int WmInput = 0x00FF;
     public const int WmKeyDown = 0x0100;
+    public const int WmImeStartComposition = 0x010D;
+    public const int WmImeEndComposition = 0x010E;
+    public const int WmImeComposition = 0x010F;
     public const int WmMouseMove = 0x0200;
     public const int WmLButtonUp = 0x0202;
     public const int WmMouseWheel = 0x020A;
@@ -35,6 +39,12 @@ internal static class NativeMethods
     public const int WmExitSizeMove = 0x0232;
 
     public const int WaInactive = 0;
+    public const int MaNoActivate = 3;
+
+    public const uint GcsCompStr = 0x0008;
+    public const uint GcsResultStr = 0x0800;
+    public const uint CfsPoint = 0x0002;
+    public const uint CfsCandidatePos = 0x0040;
 
     public const int HtCaption = 2;
     public const int HtLeft = 10;
@@ -386,8 +396,102 @@ internal static class NativeMethods
     [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
     public static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string? pszSubIdList);
 
+    [DllImport("user32.dll")]
+    public static extern bool HideCaret(IntPtr hWnd);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CompositionForm
+    {
+        public uint dwStyle;
+        public NativePoint ptCurrentPos;
+        public NativeRect rcArea;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CandidateForm
+    {
+        public uint dwIndex;
+        public uint dwStyle;
+        public NativePoint ptCurrentPos;
+        public NativeRect rcArea;
+    }
+
     [DllImport("imm32.dll")]
     public static extern uint ImmGetVirtualKey(IntPtr hWnd);
+
+    [DllImport("imm32.dll")]
+    public static extern IntPtr ImmGetContext(IntPtr hWnd);
+
+    [DllImport("imm32.dll")]
+    public static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hImc);
+
+    [DllImport("imm32.dll", CharSet = CharSet.Unicode)]
+    public static extern int ImmGetCompositionStringW(IntPtr hImc, uint dwIndex, IntPtr lpBuf, uint dwBufLen);
+
+    [DllImport("imm32.dll")]
+    public static extern bool ImmSetCompositionWindow(IntPtr hImc, ref CompositionForm lpCompForm);
+
+    [DllImport("imm32.dll")]
+    public static extern bool ImmSetCandidateWindow(IntPtr hImc, ref CandidateForm lpCandidate);
+
+    public static bool HasActiveImmComposition(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        IntPtr himc = ImmGetContext(hWnd);
+        if (himc == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            return ImmGetCompositionStringW(himc, GcsCompStr, IntPtr.Zero, 0) > 0;
+        }
+        finally
+        {
+            ImmReleaseContext(hWnd, himc);
+        }
+    }
+
+    public static void SetImeWindowPosition(IntPtr hWnd, int localX, int localY)
+    {
+        if (hWnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        IntPtr himc = ImmGetContext(hWnd);
+        if (himc == IntPtr.Zero)
+        {
+            return;
+        }
+
+        try
+        {
+            var comp = new CompositionForm
+            {
+                dwStyle = CfsPoint,
+                ptCurrentPos = new NativePoint(localX, localY)
+            };
+            _ = ImmSetCompositionWindow(himc, ref comp);
+
+            var cand = new CandidateForm
+            {
+                dwIndex = 0,
+                dwStyle = CfsCandidatePos,
+                ptCurrentPos = new NativePoint(localX, localY + 4)
+            };
+            _ = ImmSetCandidateWindow(himc, ref cand);
+        }
+        finally
+        {
+            ImmReleaseContext(hWnd, himc);
+        }
+    }
 
     public static bool IsKeyDown(Keys key)
     {

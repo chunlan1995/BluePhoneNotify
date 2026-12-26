@@ -21,10 +21,9 @@ internal static class SetupProgram
         bool silent = args.Contains("--silent", StringComparer.OrdinalIgnoreCase);
         bool noShortcuts = args.Contains("--no-shortcuts", StringComparer.OrdinalIgnoreCase);
         bool noLaunch = args.Contains("--no-launch", StringComparer.OrdinalIgnoreCase);
-        string installDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Programs",
-            AppId);
+
+        var detectedDirs = InstallLocationDetector.DetectCandidates();
+        string installDir = detectedDirs.FirstOrDefault() ?? InstallLocationDetector.DefaultCleanInstallDir;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -38,7 +37,7 @@ internal static class SetupProgram
             }
         }
 
-        string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.0.0";
+        string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.0.2";
 
         if (silent)
         {
@@ -66,9 +65,291 @@ internal static class SetupProgram
         }
 
         ApplicationConfiguration.Initialize();
-        using var form = new SetupWizardForm(installDir, version);
+        using var form = new SetupWizardForm(installDir, detectedDirs, version);
         System.Windows.Forms.Application.Run(form);
         return form.InstallSucceeded ? 0 : 1;
+    }
+}
+
+/// <summary>
+/// Automatically sniffs existing BluePhoneNotify / PhoneNotify installations across Windows Registry,
+/// running processes, Desktop/Start Menu .lnk shortcuts, ancestor directories, Desktop folders, and common program paths
+/// so upgrading replaces the existing EXE in-place while preserving Data/!
+/// </summary>
+internal static class InstallLocationDetector
+{
+    public static string DefaultCleanInstallDir =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", SetupProgram.AppId);
+
+    public static List<string> DetectCandidates()
+    {
+        var results = new List<(string Path, int Priority)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void Consider(string? rawDir, int basePriority, bool requireExeOrData = true)
+        {
+            if (string.IsNullOrWhiteSpace(rawDir))
+            {
+                return;
+            }
+
+            string full;
+            try
+            {
+                full = Path.GetFullPath(rawDir.Trim().Trim('"')).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            catch
+            {
+                return;
+            }
+
+            if (full.Length < 4 || IsBuildOrTempArtifactPath(full))
+            {
+                return;
+            }
+
+            bool hasExe = File.Exists(Path.Combine(full, "PhoneNotify.exe"));
+            bool hasData = Directory.Exists(Path.Combine(full, "Data"));
+            if (requireExeOrData && !hasExe && !hasData)
+            {
+                return;
+            }
+
+            if (!seen.Add(full))
+            {
+                return;
+            }
+
+            // Strongly prefer folders that already hold user's Data/ (SMS history & keymap profiles)
+            int score = basePriority + (hasData ? 25 : 0) + (hasExe ? 10 : 0);
+            results.Add((full, score));
+        }
+
+        // 1. Windows Uninstall Registry (HKCU & HKLM)
+        Consider(ReadRegistryInstallLocation(Registry.CurrentUser), 100, requireExeOrData: false);
+        Consider(ReadRegistryInstallLocation(Registry.LocalMachine), 95, requireExeOrData: false);
+
+        // 2. Currently running PhoneNotify.exe process in memory
+        foreach (var p in Process.GetProcessesByName("PhoneNotify"))
+        {
+            try
+            {
+                string? exe = p.MainModule?.FileName;
+                if (!string.IsNullOrEmpty(exe))
+                {
+                    Consider(Path.GetDirectoryName(exe), 92);
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                p.Dispose();
+            }
+        }
+
+        // 3. Existing Desktop & Start Menu .lnk shortcuts
+        foreach (string lnk in GetKnownShortcutPaths())
+        {
+            string? targetExe = TryResolveShortcutTarget(lnk);
+            if (!string.IsNullOrEmpty(targetExe))
+            {
+                Consider(Path.GetDirectoryName(targetExe), 88);
+            }
+        }
+
+        // 4. Current directory / ancestor directories of Setup.exe (e.g. running Setup beside PhoneNotify.exe or from project folder)
+        string? setupDir = Path.GetDirectoryName(Environment.ProcessPath);
+        string? cursor = setupDir;
+        for (int depth = 0; depth < 4 && !string.IsNullOrEmpty(cursor); depth++)
+        {
+            Consider(cursor, 82 - depth * 2);
+            cursor = Path.GetDirectoryName(cursor);
+        }
+
+        // 5. Desktop top-level folders (catches portable copies on Desktop such as Desktop\PhoneNotify)
+        string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        if (Directory.Exists(desktop))
+        {
+            Consider(Path.Combine(desktop, "PhoneNotify"), 80);
+            Consider(Path.Combine(desktop, "BluePhoneNotify"), 80);
+            try
+            {
+                foreach (string sub in Directory.EnumerateDirectories(desktop))
+                {
+                    if (File.Exists(Path.Combine(sub, "PhoneNotify.exe")))
+                    {
+                        Consider(sub, 76);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // 6. Standard per-user & per-drive installation folders
+        Consider(DefaultCleanInstallDir, 74);
+        Consider(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "PhoneNotify"), 72);
+        Consider(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "BluePhoneNotify"), 70);
+        Consider(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PhoneNotify"), 68);
+
+        try
+        {
+            foreach (var drive in DriveInfo.GetDrives().Where(d => d.IsReady && d.DriveType == DriveType.Fixed))
+            {
+                string root = drive.RootDirectory.FullName;
+                foreach (string folder in new[]
+                {
+                    "BluePhoneNotify", "PhoneNotify",
+                    @"Program Files\BluePhoneNotify", @"Program Files\PhoneNotify",
+                    @"Apps\BluePhoneNotify", @"Apps\PhoneNotify",
+                    @"Tools\BluePhoneNotify", @"Tools\PhoneNotify",
+                    @"Software\BluePhoneNotify", @"Software\PhoneNotify"
+                })
+                {
+                    Consider(Path.Combine(root, folder), 65);
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return results
+            .OrderByDescending(r => r.Priority)
+            .Select(r => r.Path)
+            .ToList();
+    }
+
+    public static bool IsExistingInstallDirectory(string? dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir))
+        {
+            return false;
+        }
+
+        try
+        {
+            string full = Path.GetFullPath(dir.Trim().Trim('"'));
+            return File.Exists(Path.Combine(full, "PhoneNotify.exe")) ||
+                   Directory.Exists(Path.Combine(full, "Data"));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsBuildOrTempArtifactPath(string fullPath)
+    {
+        string norm = fullPath.Replace('/', '\\') + "\\";
+        string tempRoot = Path.GetTempPath().Replace('/', '\\');
+        if (norm.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        foreach (string marker in new[]
+        {
+            @"\artifacts\",
+            @"\bin\Release\",
+            @"\bin\Debug\",
+            @"\obj\",
+            @"\backups\",
+            @"\work\"
+        })
+        {
+            if (norm.Contains(marker, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string? ReadRegistryInstallLocation(RegistryKey hive)
+    {
+        try
+        {
+            using var key = hive.OpenSubKey(SetupProgram.UninstallRegPath);
+            string? loc = key?.GetValue("InstallLocation") as string;
+            if (!string.IsNullOrWhiteSpace(loc) && Directory.Exists(loc))
+            {
+                return loc;
+            }
+
+            string? icon = key?.GetValue("DisplayIcon") as string;
+            if (!string.IsNullOrWhiteSpace(icon))
+            {
+                string clean = icon.Split(',')[0].Trim('"');
+                if (File.Exists(clean))
+                {
+                    return Path.GetDirectoryName(clean);
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private static IEnumerable<string> GetKnownShortcutPaths()
+    {
+        string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        string publicDesktop = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
+        string programs = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+
+        yield return Path.Combine(desktop, "BluePhoneNotify.lnk");
+        yield return Path.Combine(desktop, "PhoneNotify.lnk");
+        yield return Path.Combine(publicDesktop, "BluePhoneNotify.lnk");
+        yield return Path.Combine(publicDesktop, "PhoneNotify.lnk");
+        yield return Path.Combine(programs, "BluePhoneNotify", "BluePhoneNotify.lnk");
+        yield return Path.Combine(programs, "BluePhoneNotify.lnk");
+        yield return Path.Combine(programs, "PhoneNotify.lnk");
+    }
+
+    private static string? TryResolveShortcutTarget(string lnkPath)
+    {
+        if (!File.Exists(lnkPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            Type? shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null)
+            {
+                return null;
+            }
+
+            dynamic? shell = Activator.CreateInstance(shellType);
+            if (shell == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                dynamic shortcut = shell.CreateShortcut(lnkPath);
+                string? target = shortcut.TargetPath as string;
+                Marshal.FinalReleaseComObject(shortcut);
+                return File.Exists(target) ? target : null;
+            }
+            finally
+            {
+                Marshal.FinalReleaseComObject(shell);
+            }
+        }
+        catch
+        {
+            return null;
+        }
     }
 }
 
@@ -83,12 +364,12 @@ internal static class InstallEngine
         Action<int, string>? progress)
     {
         targetDir = Path.GetFullPath(targetDir);
-        progress?.Invoke(10, "正在检查运行中的旧版进程…");
+        progress?.Invoke(10, "正在检查目标目录中运行中的旧版进程…");
         StopRunningProcessesInDirectory(targetDir);
 
         Directory.CreateDirectory(targetDir);
 
-        progress?.Invoke(25, "正在解压核心程序与投屏引擎组件（保留已有 Data 数据）…");
+        progress?.Invoke(25, "正在写入最新程序与默认键位（完整保留已有 Data 数据）…");
         using var payloadStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip")
             ?? throw new InvalidOperationException("安装包内未找到 payload.zip 资源。");
 
@@ -110,15 +391,18 @@ internal static class InstallEngine
                     throw new IOException("非法安装路径条目：" + entry.FullName);
                 }
 
-                // Never overwrite user's Data folder contents if any ever existed
+                // If payload includes seed defaults under Data/ (such as Data/mapping-default.json),
+                // ONLY write them on fresh installs when the file does NOT already exist — NEVER overwrite existing Data files!
                 string relative = Path.GetRelativePath(targetDir, destination);
-                if (relative.StartsWith("Data" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                bool isUnderData = relative.StartsWith("Data" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                                   relative.StartsWith("Data/", StringComparison.OrdinalIgnoreCase);
+                if (isUnderData && File.Exists(destination))
                 {
                     continue;
                 }
 
                 Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                entry.ExtractToFile(destination, overwrite: true);
+                entry.ExtractToFile(destination, overwrite: !isUnderData);
 
                 int pct = 25 + (int)Math.Round(index * 50.0 / total);
                 progress?.Invoke(pct, $"正在写入：{entry.Name}");
@@ -131,14 +415,14 @@ internal static class InstallEngine
 
         if (createDesktopShortcut)
         {
-            progress?.Invoke(82, "正在创建桌面快捷方式…");
+            progress?.Invoke(82, "正在更新桌面快捷方式…");
             string desktopLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "BluePhoneNotify.lnk");
             CreateShortcut(desktopLnk, exePath, targetDir, SetupProgram.DisplayName);
         }
 
         if (createStartMenuShortcut)
         {
-            progress?.Invoke(90, "正在创建开始菜单快捷方式…");
+            progress?.Invoke(90, "正在更新开始菜单快捷方式…");
             string startMenuDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "BluePhoneNotify");
             Directory.CreateDirectory(startMenuDir);
             CreateShortcut(Path.Combine(startMenuDir, "BluePhoneNotify.lnk"), exePath, targetDir, SetupProgram.DisplayName);
@@ -146,11 +430,11 @@ internal static class InstallEngine
 
         if (registerUninstall)
         {
-            progress?.Invoke(96, "正在注册 Windows 应用卸载信息…");
+            progress?.Invoke(96, "正在更新 Windows 应用安装位置记录…");
             RegisterWindowsUninstaller(targetDir, exePath, uninstallerScript, version);
         }
 
-        progress?.Invoke(100, "✓ 安装完成！");
+        progress?.Invoke(100, "✓ 安装/升级完成！");
     }
 
     public static void LaunchInstalledApp(string targetDir)
@@ -311,15 +595,21 @@ internal sealed class SetupWizardForm : Form
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hWnd, int attribute, ref int value, int size);
 
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string? pszSubIdList);
+
     private static readonly Color BgDark = Color.FromArgb(20, 23, 30);
     private static readonly Color SurfaceDark = Color.FromArgb(30, 35, 46);
     private static readonly Color BorderDark = Color.FromArgb(56, 65, 84);
     private static readonly Color AccentBlue = Color.FromArgb(59, 130, 246);
     private static readonly Color AccentBottom = Color.FromArgb(37, 99, 235);
+    private static readonly Color SuccessGreen = Color.FromArgb(52, 211, 153);
     private static readonly Color TextPrimary = Color.FromArgb(244, 247, 252);
     private static readonly Color TextMuted = Color.FromArgb(148, 160, 184);
 
     private readonly TextBox _dirBox;
+    private readonly ContextMenuStrip _candidatesMenu = new();
+    private readonly Label _detectBadge;
     private readonly CheckBox _desktopCheck;
     private readonly CheckBox _startMenuCheck;
     private readonly CheckBox _launchCheck;
@@ -334,7 +624,7 @@ internal sealed class SetupWizardForm : Form
 
     public bool InstallSucceeded => _completed;
 
-    public SetupWizardForm(string defaultDir, string version)
+    public SetupWizardForm(string preferredDir, IReadOnlyList<string> detectedCandidates, string version)
     {
         _version = version;
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -342,12 +632,12 @@ internal sealed class SetupWizardForm : Form
 
         int S(int v) => (int)Math.Round(v * DeviceDpi / 96f);
 
-        Text = $"BluePhoneNotify v{version} 安装向导";
+        Text = $"BluePhoneNotify v{version} 安装与升级向导";
         Font = new Font("Microsoft YaHei UI", 9.5f);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(S(540), S(386));
+        ClientSize = new Size(S(552), S(396));
         BackColor = BgDark;
         ForeColor = TextPrimary;
 
@@ -373,11 +663,10 @@ internal sealed class SetupWizardForm : Form
             _ = DwmSetWindowAttribute(Handle, 36, ref text, 4);
         };
 
-        // Hero Banner
         var hero = new Panel
         {
             Dock = DockStyle.Top,
-            Height = S(96),
+            Height = S(94),
             BackColor = Color.FromArgb(16, 20, 28)
         };
         hero.Paint += (_, e) =>
@@ -387,22 +676,22 @@ internal sealed class SetupWizardForm : Form
             using var grad = new LinearGradientBrush(hero.ClientRectangle, Color.FromArgb(24, 36, 66), Color.FromArgb(15, 19, 28), LinearGradientMode.ForwardDiagonal);
             g.FillRectangle(grad, hero.ClientRectangle);
 
-            var iconRect = new RectangleF(S(24), S(22), S(52), S(52));
+            var iconRect = new RectangleF(S(24), S(21), S(52), S(52));
             DrawEmblem(g, iconRect);
 
             TextRenderer.DrawText(
                 g,
                 $"BluePhoneNotify  v{_version}",
                 new Font("Microsoft YaHei UI", 14f, FontStyle.Bold),
-                new Rectangle(S(90), S(22), hero.Width - S(110), S(28)),
+                new Rectangle(S(90), S(20), hero.Width - S(110), S(28)),
                 TextPrimary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
             TextRenderer.DrawText(
                 g,
-                "Android USB 手机实时模拟器 · 原生键鼠映射 · 短信与通知本地同步",
+                "Android USB 手机实时模拟器 · 内置 19 键 Default 方案 · 自动嗅探旧版升级",
                 new Font("Microsoft YaHei UI", 9f),
-                new Rectangle(S(90), S(52), hero.Width - S(110), S(22)),
+                new Rectangle(S(90), S(50), hero.Width - S(110), S(22)),
                 TextMuted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
@@ -413,82 +702,139 @@ internal sealed class SetupWizardForm : Form
         var body = new Panel
         {
             Dock = DockStyle.Fill,
-            Padding = new Padding(S(24), S(18), S(24), S(18)),
             BackColor = BgDark
         };
 
-        var dirLabel = new Label
+        _detectBadge = new Label
         {
-            Text = "安装目标目录（升级安装会自动保留已有 Data 数据）：",
-            AutoSize = true,
-            ForeColor = TextMuted,
-            Location = new Point(S(24), S(16))
+            AutoSize = false,
+            Bounds = new Rectangle(S(24), S(14), S(504), S(22)),
+            Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold),
+            ForeColor = SuccessGreen
         };
+
+        var allChoices = new List<string>();
+        foreach (string candidate in detectedCandidates)
+        {
+            if (!allChoices.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+            {
+                allChoices.Add(candidate);
+            }
+        }
+
+        if (!allChoices.Contains(InstallLocationDetector.DefaultCleanInstallDir, StringComparer.OrdinalIgnoreCase))
+        {
+            allChoices.Add(InstallLocationDetector.DefaultCleanInstallDir);
+        }
+
+        bool hasHistoryChoices = allChoices.Count > 1;
+        int dirHostWidth = hasHistoryChoices ? S(346) : S(414);
 
         var dirHost = new Panel
         {
-            Bounds = new Rectangle(S(24), S(40), S(402), S(34)),
+            Bounds = new Rectangle(S(24), S(38), dirHostWidth, S(34)),
             BackColor = SurfaceDark,
-            Padding = new Padding(S(8), S(7), S(8), S(5))
+            Padding = new Padding(S(10), S(7), S(10), S(5))
         };
         dirHost.Paint += (_, e) =>
         {
-            using var pen = new Pen(BorderDark, 1f);
+            using var pen = new Pen(_dirBox != null && _dirBox.Focused ? AccentBlue : BorderDark, 1f);
             e.Graphics.DrawRectangle(pen, 0, 0, dirHost.Width - 1, dirHost.Height - 1);
         };
 
         _dirBox = new TextBox
         {
-            Text = defaultDir,
+            Text = preferredDir,
             Dock = DockStyle.Fill,
             BorderStyle = BorderStyle.None,
             BackColor = SurfaceDark,
-            ForeColor = TextPrimary
+            ForeColor = TextPrimary,
+            Font = new Font("Microsoft YaHei UI", 9.5f),
+            ShortcutsEnabled = true
+        };
+        _dirBox.HandleCreated += (_, _) => _ = SetWindowTheme(_dirBox.Handle, "DarkMode_Explorer", null);
+        _dirBox.GotFocus += (_, _) => dirHost.Invalidate();
+        _dirBox.LostFocus += (_, _) => dirHost.Invalidate();
+        dirHost.MouseDown += (_, _) =>
+        {
+            if (!_dirBox.Focused)
+            {
+                _dirBox.Focus();
+            }
         };
         dirHost.Controls.Add(_dirBox);
 
-        _browseBtn = CreateStyledButton("浏览…", primary: false, new Rectangle(S(434), S(40), S(82), S(34)));
+        Button? historyBtn = null;
+        if (hasHistoryChoices)
+        {
+            _candidatesMenu.BackColor = SurfaceDark;
+            _candidatesMenu.ForeColor = TextPrimary;
+            _candidatesMenu.ShowImageMargin = false;
+            foreach (string choice in allChoices)
+            {
+                string captured = choice;
+                bool exists = InstallLocationDetector.IsExistingInstallDirectory(captured);
+                string tag = exists ? " [现有位置 · 覆盖升级]" : " [默认新装目录]";
+                var item = new ToolStripMenuItem(captured + tag)
+                {
+                    BackColor = SurfaceDark,
+                    ForeColor = exists ? SuccessGreen : TextPrimary
+                };
+                item.Click += (_, _) =>
+                {
+                    _dirBox.Text = captured;
+                    _dirBox.SelectionStart = _dirBox.TextLength;
+                };
+                _candidatesMenu.Items.Add(item);
+            }
+
+            historyBtn = CreateStyledButton("位置 ▾", primary: false, new Rectangle(S(376), S(38), S(64), S(34)));
+            historyBtn.Click += (_, _) => _candidatesMenu.Show(historyBtn, new Point(0, historyBtn.Height + 2));
+        }
+
+        _browseBtn = CreateStyledButton("浏览…", primary: false, new Rectangle(S(446), S(38), S(82), S(34)));
         _browseBtn.Click += (_, _) =>
         {
             using var fbd = new FolderBrowserDialog
             {
-                Description = "选择 BluePhoneNotify 安装目录",
+                Description = "选择 BluePhoneNotify 安装或升级目录",
                 SelectedPath = _dirBox.Text
             };
             if (fbd.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
             {
                 _dirBox.Text = fbd.SelectedPath;
+                _dirBox.SelectionStart = _dirBox.TextLength;
             }
         };
 
         _desktopCheck = new CheckBox
         {
-            Text = "创建桌面快捷方式 (BluePhoneNotify)",
+            Text = "创建/更新桌面快捷方式 (BluePhoneNotify)",
             Checked = true,
             AutoSize = true,
             ForeColor = TextPrimary,
-            Location = new Point(S(26), S(88))
+            Location = new Point(S(26), S(86))
         };
         _startMenuCheck = new CheckBox
         {
-            Text = "添加到 Windows 开始菜单与已安装应用列表",
+            Text = "记录安装位置到系统注册表与开始菜单（方便后续版本自动嗅探升级）",
             Checked = true,
             AutoSize = true,
             ForeColor = TextPrimary,
-            Location = new Point(S(26), S(116))
+            Location = new Point(S(26), S(114))
         };
         _launchCheck = new CheckBox
         {
-            Text = "安装完成后立即启动 BluePhoneNotify",
+            Text = "完成后立即启动 BluePhoneNotify",
             Checked = true,
             AutoSize = true,
             ForeColor = TextPrimary,
-            Location = new Point(S(26), S(144))
+            Location = new Point(S(26), S(142))
         };
 
         var progressTrack = new Panel
         {
-            Bounds = new Rectangle(S(24), S(186), S(492), S(8)),
+            Bounds = new Rectangle(S(24), S(186), S(504), S(8)),
             BackColor = SurfaceDark
         };
         _progressFill = new Panel
@@ -502,12 +848,12 @@ internal sealed class SetupWizardForm : Form
         {
             Text = "准备就绪 · 无需预先安装 .NET 运行时，开箱即用",
             AutoSize = false,
-            Bounds = new Rectangle(S(24), S(200), S(492), S(22)),
+            Bounds = new Rectangle(S(24), S(200), S(504), S(22)),
             ForeColor = TextMuted,
             Font = new Font("Microsoft YaHei UI", 8.75f)
         };
 
-        var cancelBtn = CreateStyledButton("关闭", primary: false, new Rectangle(S(318), S(234), S(92), S(36)));
+        var cancelBtn = CreateStyledButton("关闭", primary: false, new Rectangle(S(326), S(240), S(92), S(36)));
         cancelBtn.Click += (_, _) =>
         {
             if (!_installing)
@@ -516,18 +862,53 @@ internal sealed class SetupWizardForm : Form
             }
         };
 
-        _installBtn = CreateStyledButton("立即安装", primary: true, new Rectangle(S(418), S(234), S(98), S(36)));
+        _installBtn = CreateStyledButton("立即安装", primary: true, new Rectangle(S(426), S(240), S(102), S(36)));
         _installBtn.Click += async (_, _) => await RunInstallClickedAsync(progressTrack.Width);
 
+        _dirBox.TextChanged += (_, _) => RefreshUpgradeIndicator();
+        RefreshUpgradeIndicator();
+
         body.Controls.AddRange([
-            dirLabel, dirHost, _browseBtn,
+            _detectBadge, dirHost, _browseBtn,
             _desktopCheck, _startMenuCheck, _launchCheck,
             progressTrack, _statusLabel,
             cancelBtn, _installBtn
         ]);
+        if (historyBtn != null)
+        {
+            body.Controls.Add(historyBtn);
+        }
 
         Controls.Add(body);
         Controls.Add(hero);
+        Shown += (_, _) =>
+        {
+            // Keep caret cleanly at the end instead of selecting the entire prefilled path on dialog open!
+            _dirBox.SelectionLength = 0;
+            _dirBox.SelectionStart = _dirBox.TextLength;
+        };
+    }
+
+    private void RefreshUpgradeIndicator()
+    {
+        if (_completed || _installing)
+        {
+            return;
+        }
+
+        bool isUpgrade = InstallLocationDetector.IsExistingInstallDirectory(_dirBox.Text);
+        if (isUpgrade)
+        {
+            _detectBadge.Text = "✓ 已自动嗅探到现有安装位置：将直接替换 EXE 并保留全部 Data 数据与键位";
+            _detectBadge.ForeColor = SuccessGreen;
+            _installBtn.Text = "覆盖升级";
+        }
+        else
+        {
+            _detectBadge.Text = "安装目标目录（全新安装将自动内置 19 键 Default 默认方案）：";
+            _detectBadge.ForeColor = TextMuted;
+            _installBtn.Text = "立即安装";
+        }
     }
 
     private async Task RunInstallClickedAsync(int maxBarWidth)
@@ -572,7 +953,7 @@ internal sealed class SetupWizardForm : Form
                     _version,
                     desktop,
                     startMenu,
-                    registerUninstall: startMenu,
+                    registerUninstall: true,
                     (pct, msg) =>
                     {
                         if (!IsDisposed && IsHandleCreated)

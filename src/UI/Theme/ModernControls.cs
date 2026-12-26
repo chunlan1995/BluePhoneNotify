@@ -647,16 +647,20 @@ internal sealed class RoundedFlowPanel : FlowLayoutPanel
     }
 }
 
-internal sealed class ModernSearchBox : UserControl
+internal sealed class ModernSearchBox : Panel
 {
     private readonly TextBox _inner = new()
     {
         BorderStyle = BorderStyle.None,
         BackColor = ThemePalette.Sidebar,
-        ForeColor = ThemePalette.Text
+        ForeColor = ThemePalette.Text,
+        Font = Typography.Body,
+        ShortcutsEnabled = true
     };
 
     private bool _focused;
+
+    internal TextBox InnerTextBox => _inner;
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public string PlaceholderText
@@ -669,7 +673,13 @@ internal sealed class ModernSearchBox : UserControl
     public string QueryText
     {
         get => _inner.Text;
-        set => _inner.Text = value;
+        set
+        {
+            if (_inner.Text != value)
+            {
+                _inner.Text = value;
+            }
+        }
     }
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -690,13 +700,22 @@ internal sealed class ModernSearchBox : UserControl
         _inner.KeyDown += (_, e) => InputKeyDown?.Invoke(this, e);
         _inner.GotFocus += (_, _) => { _focused = true; Invalidate(); };
         _inner.LostFocus += (_, _) => { _focused = false; Invalidate(); };
-        Click += (_, _) => _inner.Focus();
+        MouseDown += (_, _) =>
+        {
+            if (!_inner.Focused)
+            {
+                _inner.Focus();
+            }
+        };
     }
 
-    public void FocusInput()
+    public void FocusInput(bool selectAll = true)
     {
         _inner.Focus();
-        _inner.SelectAll();
+        if (selectAll)
+        {
+            _inner.SelectAll();
+        }
     }
 
     protected override void OnLayout(LayoutEventArgs e)
@@ -718,9 +737,13 @@ internal sealed class ModernSearchBox : UserControl
         }
 
         int top = Math.Max(2, (Height - innerHeight) / 2);
-        _inner.BackColor = ThemePalette.Sidebar;
-        _inner.ForeColor = ThemePalette.Text;
-        _inner.SetBounds(left, top, Math.Max(24, Width - left - rightPad), innerHeight);
+        if (_inner.BackColor != ThemePalette.Sidebar) _inner.BackColor = ThemePalette.Sidebar;
+        if (_inner.ForeColor != ThemePalette.Text) _inner.ForeColor = ThemePalette.Text;
+        var targetBounds = new Rectangle(left, top, Math.Max(24, Width - left - rightPad), innerHeight);
+        if (_inner.Bounds != targetBounds)
+        {
+            _inner.Bounds = targetBounds;
+        }
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -756,7 +779,7 @@ internal sealed class ModernSearchBox : UserControl
 /// <summary>
 /// Sleek dark numeric stepper replacing WinForms NumericUpDown's bright-white native spin buttons.
 /// </summary>
-internal sealed class DarkNumericInput : UserControl
+internal sealed class DarkNumericInput : Panel
 {
     private readonly TextBox _edit = new()
     {
@@ -764,7 +787,8 @@ internal sealed class DarkNumericInput : UserControl
         BackColor = ThemePalette.Sidebar,
         ForeColor = ThemePalette.Text,
         Font = Typography.Small,
-        TextAlign = HorizontalAlignment.Center
+        TextAlign = HorizontalAlignment.Center,
+        ImeMode = ImeMode.Disable
     };
     private readonly ModernButton _minus;
     private readonly ModernButton _plus;
@@ -885,9 +909,13 @@ internal sealed class DarkNumericInput : UserControl
         int editTop = Math.Max(2, (Height - editH) / 2);
         int editLeft = btnW + pad + 2;
         int editWidth = Math.Max(18, Width - (btnW + pad) * 2 - 4);
-        _edit.BackColor = ThemePalette.Sidebar;
-        _edit.ForeColor = ThemePalette.Text;
-        _edit.SetBounds(editLeft, editTop, editWidth, editH);
+        if (_edit.BackColor != ThemePalette.Sidebar) _edit.BackColor = ThemePalette.Sidebar;
+        if (_edit.ForeColor != ThemePalette.Text) _edit.ForeColor = ThemePalette.Text;
+        var targetBounds = new Rectangle(editLeft, editTop, editWidth, editH);
+        if (_edit.Bounds != targetBounds)
+        {
+            _edit.Bounds = targetBounds;
+        }
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -916,21 +944,37 @@ internal sealed class DarkNumericInput : UserControl
 
         if (decimal.TryParse(_edit.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out decimal parsed))
         {
-            Value = parsed;
+            decimal clamped = Math.Clamp(Math.Round(parsed, DecimalPlaces), Minimum, Maximum);
+            bool changed = clamped != _value;
+            _value = clamped;
+            SyncText(forceWhenFocused: true);
+            if (changed)
+            {
+                ValueChanged?.Invoke(this, EventArgs.Empty);
+            }
         }
         else
         {
-            SyncText();
+            SyncText(forceWhenFocused: true);
         }
     }
 
-    private void SyncText()
+    private void SyncText(bool forceWhenFocused = false)
     {
+        if (_edit.Focused && !forceWhenFocused)
+        {
+            return;
+        }
+
         _updatingText = true;
         try
         {
             string format = DecimalPlaces > 0 ? "F" + DecimalPlaces : "F0";
-            _edit.Text = _value.ToString(format, CultureInfo.InvariantCulture);
+            string formatted = _value.ToString(format, CultureInfo.InvariantCulture);
+            if (_edit.Text != formatted)
+            {
+                _edit.Text = formatted;
+            }
         }
         finally
         {

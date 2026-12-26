@@ -1,3 +1,4 @@
+using System.Text;
 using PhoneNotify.Domain;
 using PhoneNotify.Domain.Parsers;
 using PhoneNotify.Infrastructure.Adb;
@@ -30,6 +31,16 @@ internal sealed class WorkbenchController : IAsyncDisposable
     private bool _viewOnlyStream;
     private string _viewOnlyHint = "";
     private string _lastSentClipboard = "";
+    private readonly Lock _pasteQueueLock = new();
+    private readonly StringBuilder _pendingPasteText = new();
+    private bool _pastePacerActive;
+    private int _pasteMinIntervalMs = 65;
+
+    internal int PasteCoalesceIntervalMs
+    {
+        get => _pasteMinIntervalMs;
+        set => _pasteMinIntervalMs = Math.Max(0, value);
+    }
 
     public InputMapperEngine InputEngine { get; } = new();
     public List<GameProfileDescriptor> Profiles { get; private set; } = [];
@@ -446,7 +457,17 @@ internal sealed class WorkbenchController : IAsyncDisposable
             return;
         }
 
-        // Pure ASCII short strings go via fast INJECT_TEXT; CJK / Unicode / multi-char goes via instant SET_CLIPBOARD + paste!
+        // Preserve strict character ordering if a clipboard paste burst is currently in flight
+        lock (_pasteQueueLock)
+        {
+            if (_pastePacerActive && _pendingPasteText.Length > 0)
+            {
+                _pendingPasteText.Append(text);
+                return;
+            }
+        }
+
+        // Pure ASCII short strings go via fast INJECT_TEXT; CJK / Unicode / multi-char goes via paced SET_CLIPBOARD + paste!
         bool pureAscii = text.All(c => c >= 0x20 && c <= 0x7E);
         if (pureAscii && text.Length <= 64)
         {
@@ -465,8 +486,76 @@ internal sealed class WorkbenchController : IAsyncDisposable
             return;
         }
 
-        _lastSentClipboard = text;
-        _channel.SetClipboard(text, paste: true);
+        bool sendImmediately = false;
+        lock (_pasteQueueLock)
+        {
+            if (!_pastePacerActive)
+            {
+                _pastePacerActive = true;
+                sendImmediately = true;
+            }
+            else
+            {
+                // Coalesce rapid character/IME bursts so back-to-back SET_CLIPBOARD calls never overwrite
+                // Android's ClipboardManager before the target app finishes consuming KEYCODE_PASTE!
+                _pendingPasteText.Append(text);
+            }
+        }
+
+        if (sendImmediately)
+        {
+            _lastSentClipboard = text;
+            _channel.SetClipboard(text, paste: true);
+            if (_pasteMinIntervalMs <= 0)
+            {
+                lock (_pasteQueueLock)
+                {
+                    _pastePacerActive = false;
+                }
+            }
+            else
+            {
+                _ = DrainPendingPastesAsync();
+            }
+        }
+    }
+
+    private async Task DrainPendingPastesAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(_pasteMinIntervalMs, _shutdownCts.Token).ConfigureAwait(false);
+
+                string nextBatch;
+                IControlChannel? activeChannel;
+                lock (_pasteQueueLock)
+                {
+                    activeChannel = _channel;
+                    if (_pendingPasteText.Length == 0 || activeChannel is not { Connected: true } || _closing)
+                    {
+                        _pendingPasteText.Clear();
+                        _pastePacerActive = false;
+                        return;
+                    }
+
+                    nextBatch = _pendingPasteText.ToString();
+                    _pendingPasteText.Clear();
+                }
+
+                _lastSentClipboard = nextBatch;
+                activeChannel.SetClipboard(nextBatch, paste: true);
+            }
+        }
+        catch
+        {
+            lock (_pasteQueueLock)
+            {
+                _pendingPasteText.Clear();
+                _pastePacerActive = false;
+            }
+        }
     }
 
     public void RequestPhoneCopy(bool cut = false)
@@ -980,6 +1069,12 @@ internal sealed class WorkbenchController : IAsyncDisposable
 
     public async Task StopStreamAsync()
     {
+        lock (_pasteQueueLock)
+        {
+            _pendingPasteText.Clear();
+            _pastePacerActive = false;
+        }
+
         AutoSaveIfDirty();
         ReleaseAllInputs();
         if (Mode == WorkbenchMode.Play)

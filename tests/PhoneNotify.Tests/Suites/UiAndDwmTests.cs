@@ -355,7 +355,7 @@ internal static class UiAndDwmTests
             wb.Controller.ActiveProfile.Bindings.Add(new TouchBinding
             {
                 Name = "闪避划屏",
-                Key = Keys.E,
+                Key = Keys.Oemtilde,
                 Kind = TouchBindingKind.Swipe,
                 X = 0.68f,
                 Y = 0.72f,

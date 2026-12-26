@@ -198,6 +198,7 @@ internal sealed class WorkbenchView : UserControl
     private readonly TableLayoutPanel _workspaceGrid;
     private readonly KeymapEditorPanel _editorPanel = new();
     private readonly ViewportCanvas _canvas = new() { Dock = DockStyle.Fill, BackColor = ThemePalette.ViewportBackdrop, ImeMode = ImeMode.Disable };
+    private readonly NativePhoneImeBox _phoneImeBox = new();
     private readonly ToolTip _viewHint = new();
 
     private readonly System.Windows.Forms.Timer _inputTimer = new() { Interval = 4 };
@@ -242,6 +243,7 @@ internal sealed class WorkbenchView : UserControl
     public RawInputReceiver RawInput => _rawInput;
     public Control CanvasControl => _canvas;
     internal KeymapEditorPanel EditorPanel => _editorPanel;
+    internal NativePhoneImeBox PhoneImeBox => _phoneImeBox;
     internal MappingOverlayForm? OverlayWindow => _overlay;
     internal IntPtr OverlayHandle => _overlay is { IsDisposed: false, IsHandleCreated: true } ? _overlay.Handle : IntPtr.Zero;
     internal ModernButton CaptureToggleButton => _captureToggle;
@@ -402,7 +404,7 @@ internal sealed class WorkbenchView : UserControl
 
         _viewHint.SetToolTip(_viewFitButton, "恢复适配窗口；Ctrl+Shift+滚轮缩放本地视口，Ctrl+滚轮在手机内双指缩放。");
         _viewHint.SetToolTip(_hudToggle, "游玩模式下显示半透明按键提示浮层（快捷键 F12）");
-        _viewHint.SetToolTip(_imeToggleButton, "展开中文速输条（快捷键 Ctrl+Shift+I），使用电脑输入法打字回车即上屏到手机");
+        _viewHint.SetToolTip(_imeToggleButton, "点击手机输入框即可直接用电脑输入法原生打字；也可展开此快捷条粘贴长文本 (Ctrl+Shift+I)");
         _viewHint.SetToolTip(_snapRatioButton, "自动消除画面四周黑边，贴合当前手机横竖屏比例");
 
         _utilityBar.Controls.AddRange([
@@ -517,6 +519,8 @@ internal sealed class WorkbenchView : UserControl
             Padding = new Padding(ScaleDpi(4)),
             Margin = Padding.Empty
         };
+        _canvas.Controls.Add(_phoneImeBox);
+        _phoneImeBox.TextCommitted += text => RunPointerAction(() => _controller.SendBrowseText(text));
         canvasFrame.Controls.Add(_canvas);
 
         _workspaceGrid.Controls.Add(canvasFrame, 0, 0);
@@ -1086,6 +1090,12 @@ internal sealed class WorkbenchView : UserControl
 
     public bool ProcessHostCmdKey(IntPtr hwnd, Keys keyData)
     {
+        // Let Windows native TSF / IMM32 IME handle candidate selection, Enter, Escape, Arrows, and Backspace uninterrupted!
+        if (_phoneImeBox.Focused && _phoneImeBox.IsImeComposing)
+        {
+            return false;
+        }
+
         Keys keyCode = keyData & Keys.KeyCode;
         if (keyCode == Keys.ProcessKey && hwnd != IntPtr.Zero)
         {
@@ -1263,6 +1273,11 @@ internal sealed class WorkbenchView : UserControl
 
     public void HandleKeyDown(KeyEventArgs e)
     {
+        if (_phoneImeBox.Focused && _phoneImeBox.IsImeComposing)
+        {
+            return;
+        }
+
         if (ProcessHostCmdKey(IsHandleCreated ? Handle : IntPtr.Zero, e.KeyData))
         {
             e.Handled = true;
@@ -1270,7 +1285,7 @@ internal sealed class WorkbenchView : UserControl
             return;
         }
 
-        // If user is typing inside Chinese IME box or Keymap Editor inputs, never intercept normal typing keys
+        // If user is typing inside top paste bar or Keymap Editor inputs, never intercept normal typing keys
         if ((_imeBar.Visible && _imeBar.ContainsFocus) || _editorPanel.IsTextInputFocused)
         {
             return;
@@ -1295,6 +1310,7 @@ internal sealed class WorkbenchView : UserControl
 
         if (e.Control && e.Shift && e.KeyCode == Keys.I)
         {
+            _phoneImeBox.FlushCommittedTextNow();
             ToggleImeBar(!_imeBar.Visible);
             e.Handled = true;
             e.SuppressKeyPress = true;
@@ -1305,6 +1321,7 @@ internal sealed class WorkbenchView : UserControl
         {
             if (e.KeyCode == Keys.V)
             {
+                _phoneImeBox.FlushCommittedTextNow();
                 TryPasteWindowsClipboardToPhone();
                 e.Handled = true;
                 e.SuppressKeyPress = true;
@@ -1313,6 +1330,7 @@ internal sealed class WorkbenchView : UserControl
 
             if (e.KeyCode == Keys.C)
             {
+                _phoneImeBox.FlushCommittedTextNow();
                 _controller.RequestPhoneCopy(cut: false);
                 e.Handled = true;
                 e.SuppressKeyPress = true;
@@ -1321,6 +1339,7 @@ internal sealed class WorkbenchView : UserControl
 
             if (e.KeyCode == Keys.X)
             {
+                _phoneImeBox.FlushCommittedTextNow();
                 _controller.RequestPhoneCopy(cut: true);
                 e.Handled = true;
                 e.SuppressKeyPress = true;
@@ -1330,6 +1349,7 @@ internal sealed class WorkbenchView : UserControl
 
         if (AndroidKeycodes.TryMapBrowseSpecialKey(e.KeyCode, e.Modifiers, out int androidKey, out int meta))
         {
+            _phoneImeBox.FlushCommittedTextNow();
             RunPointerAction(() => _controller.SendBrowseKey(androidKey, meta));
             e.Handled = true;
             e.SuppressKeyPress = true;
@@ -1341,6 +1361,7 @@ internal sealed class WorkbenchView : UserControl
         if (_recordingKey ||
             _controller.Mode != WorkbenchMode.Browse ||
             !_controller.IsChannelConnected ||
+            _phoneImeBox.Focused ||
             (_imeBar.Visible && _imeBar.ContainsFocus) ||
             _editorPanel.IsTextInputFocused)
         {
@@ -1802,9 +1823,10 @@ internal sealed class WorkbenchView : UserControl
             }
 
             _controller.ExitPlayModeIfActive();
-            _controller.ActiveProfile.Bindings[_selectedBindingIndex].Name = name;
+            var binding = _controller.ActiveProfile.Bindings[_selectedBindingIndex];
+            binding.Name = name;
             ScheduleProfileAutoSave();
-            SyncEditorPanels();
+            _editorPanel.SyncBindingNameInPlace(_selectedBindingIndex, binding);
             InvalidateOverlays();
         };
         _editorPanel.BindingKindEdited += kind =>
@@ -2006,7 +2028,7 @@ internal sealed class WorkbenchView : UserControl
 
         _canvas.MouseDown += (_, e) =>
         {
-            _canvas.Focus();
+            FocusViewportForPointer(e.Location);
             HandleSurfacePointerDown(_canvas, e);
         };
         _canvas.MouseMove += (_, e) => HandleSurfacePointerMove(e);
@@ -2122,7 +2144,7 @@ internal sealed class WorkbenchView : UserControl
                 host.Activate();
             }
 
-            _canvas.Focus();
+            FocusViewportForPointer(e.Location);
             HandleSurfacePointerDown(surface, e);
         });
         surface.PointerMove = e => RunPointerAction(() => HandleSurfacePointerMove(e));
@@ -2244,6 +2266,15 @@ internal sealed class WorkbenchView : UserControl
             _overlay.SetMode(mode);
         }
 
+        if (mode == WorkbenchMode.Browse)
+        {
+            _phoneImeBox.EnableForBrowse();
+        }
+        else
+        {
+            _phoneImeBox.ResetAndDisable();
+        }
+
         if (mode == WorkbenchMode.Play)
         {
             var host = FindForm();
@@ -2254,6 +2285,10 @@ internal sealed class WorkbenchView : UserControl
 
             _canvas.Focus();
         }
+        else if (mode == WorkbenchMode.Edit && !_editorPanel.IsTextInputFocused)
+        {
+            _canvas.Focus();
+        }
 
         InvalidateOverlays();
         FitLiveVideo();
@@ -2261,7 +2296,28 @@ internal sealed class WorkbenchView : UserControl
 
     private void FocusInteractiveSurface()
     {
-        _canvas.Focus();
+        if (_controller.Mode == WorkbenchMode.Browse && !_recordingKey)
+        {
+            _phoneImeBox.EnableForBrowse();
+            _phoneImeBox.FocusAtCanvasPoint(CanvasCenter(), _canvas.ClientSize);
+        }
+        else
+        {
+            _canvas.Focus();
+        }
+    }
+
+    private void FocusViewportForPointer(Point canvasLocation)
+    {
+        if (_controller.Mode == WorkbenchMode.Browse && !_recordingKey)
+        {
+            _phoneImeBox.EnableForBrowse();
+            _phoneImeBox.FocusAtCanvasPoint(canvasLocation, _canvas.ClientSize);
+        }
+        else
+        {
+            _canvas.Focus();
+        }
     }
 
     private void OnViewportChanged()

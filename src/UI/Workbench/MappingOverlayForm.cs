@@ -90,6 +90,18 @@ internal sealed class MappingOverlayForm : Form
         BackColor = Color.Black;
         AllowDrop = true;
         KeyPreview = true;
+        ImeMode = ImeMode.Disable;
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == NativeMethods.WmMouseActivate)
+        {
+            m.Result = (IntPtr)NativeMethods.MaNoActivate;
+            return;
+        }
+
+        base.WndProc(ref m);
     }
 
     public void SetMode(WorkbenchMode mode)
