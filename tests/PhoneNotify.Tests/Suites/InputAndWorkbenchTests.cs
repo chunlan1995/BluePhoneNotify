@@ -293,6 +293,38 @@ internal static class InputAndWorkbenchTests
             Assert.True(listedAfterRename.Any(p => p.Id == renamedDesc.Id && p.DisplayName == "暗区突围全键位"),
                 "Renamed custom profile name must reload from disk");
 
+            // Verify multi-display screencap warning prefix (e.g. Xiaomi 17 Pro Max front + rear secondary display)
+            // AND FLAG_SECURE empty screencap both succeed cleanly without 'Parameter is not valid.'!
+            state.ScreencapPrefixText =
+                "[Warning] Multiple displays were found, but no display id was specified! Defaulting to the first display found.\n" +
+                "See \"screencap -h\" for more information.\n";
+            state.WmSizeOutput = "Physical size: 1200x2608\n";
+            var toolsSvc = new DeviceToolsService(fakeAdb, paths);
+            string cleanShot = await toolsSvc.CaptureScreenshotAsync("review-synthetic");
+            using (var decodedShot = Image.FromFile(cleanShot))
+            {
+                Assert.Equal(new Size(1080, 2400), decodedShot.Size, "Multi-display warning prefix must be stripped cleanly from saved PNG");
+            }
+
+            await using var xiaomiController = new WorkbenchController(
+                fakeAdb,
+                new FakeVideoProcessFactory(),
+                hub,
+                new GameProfileStore(paths.DataDirectory),
+                paths,
+                previewMode: false);
+            Assert.True(await xiaomiController.RefreshPictureAsync(), "RefreshPictureAsync must succeed when screencap emits multi-display warning");
+
+            state.ScreencapEmpty = true; // Simulate FLAG_SECURE lockscreen returning 0 PNG bytes
+            await xiaomiController.EnsureSessionAsync();
+            Assert.True(xiaomiController.IsStreaming, "EnsureSessionAsync must still start live stream via wm size even when screencap is blocked");
+            Assert.Equal(new Size(1200, 2608), xiaomiController.PhoneScreenSize);
+
+            string hyperOsMsg = ScrcpyControlChannel.FormatControlServerFailure(
+                "java.lang.SecurityException: Injecting input events requires INJECT_EVENTS permission",
+                "连接失败");
+            Assert.True(hyperOsMsg.Contains("USB 调试（安全设置）"), "HyperOS INJECT_EVENTS denial must give clear Chinese guidance");
+
             // Verify special keys (Tab, CapsLock, Arrows, Enter) capture via ProcessHostCmdKey & 1-click Play toggle stability
             using var view = new WorkbenchView(controller);
             view.CreateControl();

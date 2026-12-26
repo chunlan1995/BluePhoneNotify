@@ -189,17 +189,15 @@ internal sealed class DeviceToolsService
         string path = _paths.NewCaptureFile(".png");
         try
         {
-            await using (var file = File.Create(path))
+            using var raw = new MemoryStream();
+            await _adb.ExecOutToStreamAsync(serial, ["screencap", "-p"], raw, ct).ConfigureAwait(false);
+            if (!PngPayloadExtractor.TryExtract(raw.GetBuffer().AsSpan(0, (int)raw.Length), out byte[] cleanPng, out var dims, out string diag) ||
+                dims.Width <= 0)
             {
-                await _adb.ExecOutToStreamAsync(serial, ["screencap", "-p"], file, ct).ConfigureAwait(false);
+                throw new IOException(string.IsNullOrWhiteSpace(diag) ? "截图无效" : diag);
             }
 
-            using var image = Image.FromFile(path);
-            if (image.Width <= 0)
-            {
-                throw new IOException("截图无效");
-            }
-
+            await File.WriteAllBytesAsync(path, cleanPng, ct).ConfigureAwait(false);
             return path;
         }
         catch

@@ -1,4 +1,5 @@
 using PhoneNotify.Domain;
+using PhoneNotify.Domain.Parsers;
 using PhoneNotify.Infrastructure.Adb;
 using PhoneNotify.Infrastructure.Runtime;
 using PhoneNotify.Infrastructure.Scrcpy;
@@ -26,6 +27,8 @@ internal sealed class WorkbenchController : IAsyncDisposable
     private bool _closing;
     private bool _notificationPanelOpen;
     private bool _profileDirty;
+    private bool _viewOnlyStream;
+    private string _viewOnlyHint = "";
     private string _lastSentClipboard = "";
 
     public InputMapperEngine InputEngine { get; } = new();
@@ -283,7 +286,9 @@ internal sealed class WorkbenchController : IAsyncDisposable
 
             if (_channel == null || !_channel.Connected)
             {
-                StatusChanged?.Invoke("手机未连接。请先连接画面。");
+                StatusChanged?.Invoke(_viewOnlyStream && _viewOnlyHint.Length > 0
+                    ? _viewOnlyHint
+                    : "手机触控未连接。请先连接画面（小米/澎湃OS需开启「USB 调试（安全设置）」）。");
                 return false;
             }
 
@@ -635,10 +640,13 @@ internal sealed class WorkbenchController : IAsyncDisposable
         }
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdownCts.Token);
-        bool gotFrame = await RefreshPictureAsync(silentOnNoDevice: true, linked.Token);
-        if (gotFrame && PhoneScreenSize.Width > 0 && !_closing && !linked.Token.IsCancellationRequested)
+        try
         {
             await StartStreamAsync(linked.Token);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            StatusChanged?.Invoke("等待连接手机：" + e.Message);
         }
     }
 
@@ -665,9 +673,24 @@ internal sealed class WorkbenchController : IAsyncDisposable
             _connectedSerial = await _adb.GetSingleUsbDeviceAsync(ct);
             using var bytes = new MemoryStream();
             await _adb.ExecOutToStreamAsync(_connectedSerial, ["screencap", "-p"], bytes, ct);
-            bytes.Position = 0;
 
-            using var image = Image.FromStream(bytes);
+            if (!PngPayloadExtractor.TryExtract(
+                    bytes.GetBuffer().AsSpan(0, (int)bytes.Length),
+                    out byte[] cleanPng,
+                    out _,
+                    out string diag))
+            {
+                var fallbackSize = await TryResolveScreenSizeFastAsync(_connectedSerial, ct);
+                if (!fallbackSize.IsEmpty)
+                {
+                    PhoneScreenSize = fallbackSize;
+                }
+
+                throw new IOException(diag);
+            }
+
+            using var cleanStream = new MemoryStream(cleanPng, writable: false);
+            using var image = Image.FromStream(cleanStream);
             var copy = new Bitmap(image);
             PhoneScreenSize = copy.Size;
             StaticFrameUpdated?.Invoke(IsStreaming ? null : copy);
@@ -676,7 +699,7 @@ internal sealed class WorkbenchController : IAsyncDisposable
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            StatusChanged?.Invoke("无法读取画面：" + e.Message);
+            StatusChanged?.Invoke("无法读取静态截图：" + e.Message);
             if (!silentOnNoDevice)
             {
                 throw;
@@ -701,30 +724,44 @@ internal sealed class WorkbenchController : IAsyncDisposable
         var token = linked.Token;
 
         _busy = true;
+        _viewOnlyStream = false;
+        _viewOnlyHint = "";
         try
         {
             ActiveProfile.Validate();
-            if (PhoneScreenSize.Width <= 0 || _connectedSerial.Length == 0)
+            _connectedSerial = await _adb.GetSingleUsbDeviceAsync(token);
+
+            var fastSize = await TryResolveScreenSizeFastAsync(_connectedSerial, token);
+            if (!fastSize.IsEmpty)
             {
-                bool ok = await RefreshPictureCoreForStartAsync(token);
-                if (!ok)
-                {
-                    throw new IOException("请先连接一台 USB 手机并刷新画面。");
-                }
+                PhoneScreenSize = fastSize;
+            }
+            else if (PhoneScreenSize.Width <= 0 || PhoneScreenSize.Height <= 0)
+            {
+                PhoneScreenSize = await ResolveScreenSizeForStreamAsync(_connectedSerial, token);
             }
 
             bool stayAwake = !(GetCachedSdkVersion?.Invoke(_connectedSerial) >= 35);
 
-            var channel = await _channelHub.AcquireAsync(_connectedSerial, ScrcpyChannelRole.Workbench, stayAwake, token);
-            if (_closing || token.IsCancellationRequested)
+            try
             {
-                await _channelHub.ReleaseAsync(_connectedSerial, ScrcpyChannelRole.Workbench);
-                return;
-            }
+                var channel = await _channelHub.AcquireAsync(_connectedSerial, ScrcpyChannelRole.Workbench, stayAwake, token);
+                if (_closing || token.IsCancellationRequested)
+                {
+                    await _channelHub.ReleaseAsync(_connectedSerial, ScrcpyChannelRole.Workbench);
+                    return;
+                }
 
-            _channel = channel;
-            _channel.Disconnected += OnChannelDisconnected;
-            _channel.ClipboardReceived += OnChannelClipboardReceived;
+                _channel = channel;
+                _channel.Disconnected += OnChannelDisconnected;
+                _channel.ClipboardReceived += OnChannelClipboardReceived;
+            }
+            catch (Exception controlErr) when (!token.IsCancellationRequested && !_closing)
+            {
+                _channel = null;
+                _viewOnlyStream = true;
+                _viewOnlyHint = "画面已连接（仅观看）· " + controlErr.Message;
+            }
 
             _video = await _videoFactory.StartAsync(_connectedSerial, PhoneScreenSize, Settings.ToStreamOptions(), token);
             if (_closing || token.IsCancellationRequested)
@@ -737,8 +774,15 @@ internal sealed class WorkbenchController : IAsyncDisposable
             StaticFrameUpdated?.Invoke(null);
             VideoAttached?.Invoke();
 
-            string audioBadge = Settings.AudioEnabled ? "声音已开启" : "已静音";
-            StatusChanged?.Invoke($"模拟器已连接 ({Settings.MaxFps}FPS · {audioBadge}) · 右键返回 · 滚轮滑动 · F8 游玩");
+            if (_viewOnlyStream)
+            {
+                StatusChanged?.Invoke(_viewOnlyHint);
+            }
+            else
+            {
+                string audioBadge = Settings.AudioEnabled ? "声音已开启" : "已静音";
+                StatusChanged?.Invoke($"模拟器已连接 ({Settings.MaxFps}FPS · {audioBadge}) · 右键返回 · 滚轮滑动 · F8 游玩");
+            }
         }
         catch (Exception)
         {
@@ -751,15 +795,55 @@ internal sealed class WorkbenchController : IAsyncDisposable
         }
     }
 
-    private async Task<bool> RefreshPictureCoreForStartAsync(CancellationToken ct)
+    private async Task<Size> TryResolveScreenSizeFastAsync(string serial, CancellationToken ct)
     {
-        _connectedSerial = await _adb.GetSingleUsbDeviceAsync(ct);
-        using var bytes = new MemoryStream();
-        await _adb.ExecOutToStreamAsync(_connectedSerial, ["screencap", "-p"], bytes, ct);
-        bytes.Position = 0;
-        using var image = Image.FromStream(bytes);
-        PhoneScreenSize = image.Size;
-        return PhoneScreenSize.Width > 0 && PhoneScreenSize.Height > 0;
+        try
+        {
+            string wmOut = await _adb.ShellAsync(serial, "wm size", ct, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            if (DisplaySizeParser.TryParseWmSize(wmOut, out var size))
+            {
+                try
+                {
+                    string dispOut = await _adb.ShellAsync(serial, "dumpsys window displays", ct, TimeSpan.FromSeconds(4)).ConfigureAwait(false);
+                    size = DisplaySizeParser.ApplyDisplayRotation(size, dispOut);
+                }
+                catch
+                {
+                }
+
+                return size;
+            }
+        }
+        catch
+        {
+        }
+
+        return Size.Empty;
+    }
+
+    private async Task<Size> ResolveScreenSizeForStreamAsync(string serial, CancellationToken ct)
+    {
+        var fast = await TryResolveScreenSizeFastAsync(serial, ct).ConfigureAwait(false);
+        if (!fast.IsEmpty)
+        {
+            return fast;
+        }
+
+        try
+        {
+            using var bytes = new MemoryStream();
+            await _adb.ExecOutToStreamAsync(serial, ["screencap", "-p"], bytes, ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+            if (PngPayloadExtractor.TryExtract(bytes.GetBuffer().AsSpan(0, (int)bytes.Length), out _, out var dims, out _) &&
+                dims.Width > 0 && dims.Height > 0)
+            {
+                return dims;
+            }
+        }
+        catch
+        {
+        }
+
+        return new Size(1080, 2400);
     }
 
     public bool ApplyPendingOrientation(int? overrideOrientation = null)
@@ -862,8 +946,20 @@ internal sealed class WorkbenchController : IAsyncDisposable
             return true;
         }
 
-        if (_channel == null || !_channel.Connected || _video == null || _video.HasExited)
+        bool videoDead = _video == null || _video.HasExited;
+        bool controlDead = !_viewOnlyStream && (_channel == null || !_channel.Connected);
+        if (videoDead || controlDead)
         {
+            if (!videoDead && _channel is ScrcpyControlChannel scc &&
+                scc.LastServerDiagnostic.Contains("INJECT_EVENTS", StringComparison.OrdinalIgnoreCase))
+            {
+                _viewOnlyStream = true;
+                _viewOnlyHint = "画面仅观看 · " + ScrcpyControlChannel.FormatControlServerFailure(scc.LastServerDiagnostic, "触控权限受限");
+                ExitPlayModeIfActive();
+                StatusChanged?.Invoke(_viewOnlyHint);
+                return true;
+            }
+
             string log = _video?.GetRecentLog() ?? "视频或触控连接已断开";
             TryWriteStreamLog(log);
             _ = HandleDisconnectAsync("视频或触控连接已断开");
@@ -927,6 +1023,8 @@ internal sealed class WorkbenchController : IAsyncDisposable
             }
         }
 
+        _viewOnlyStream = false;
+        _viewOnlyHint = "";
         StaticFrameUpdated?.Invoke(null);
         SessionStopped?.Invoke();
 

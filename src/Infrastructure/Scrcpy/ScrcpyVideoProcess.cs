@@ -139,9 +139,10 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
     public static string[] BuildArguments(string serial, Size screen = default, EmulatorStreamOptions? options = null)
     {
         var opts = options ?? EmulatorStreamOptions.Default;
-        var args = new List<string>(24)
+        var args = new List<string>(26)
         {
             "--serial=" + serial,
+            "--display-id=0",
             "--no-control",
             "--no-power-on",
             "--no-mipmaps",
@@ -209,6 +210,52 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
         EmulatorStreamOptions? options = null,
         CancellationToken ct = default)
     {
+        var effective = options ?? EmulatorStreamOptions.Default;
+        try
+        {
+            return await StartCoreAsync(scrcpyExecutable, adbExecutable, serial, initialScreen, effective, ct).ConfigureAwait(false);
+        }
+        catch (IOException) when (!ct.IsCancellationRequested)
+        {
+            // Automatic compatibility fallback for vendor ROMs rejecting low-latency codec keys or audio projection
+            bool retried = false;
+            if (effective.LowLatencyEncoder)
+            {
+                effective = effective with { LowLatencyEncoder = false };
+                retried = true;
+            }
+
+            if (retried)
+            {
+                try
+                {
+                    return await StartCoreAsync(scrcpyExecutable, adbExecutable, serial, initialScreen, effective, ct).ConfigureAwait(false);
+                }
+                catch (IOException) when (effective.AudioEnabled && !ct.IsCancellationRequested)
+                {
+                    effective = effective with { AudioEnabled = false };
+                    return await StartCoreAsync(scrcpyExecutable, adbExecutable, serial, initialScreen, effective, ct).ConfigureAwait(false);
+                }
+            }
+
+            if (effective.AudioEnabled)
+            {
+                effective = effective with { AudioEnabled = false };
+                return await StartCoreAsync(scrcpyExecutable, adbExecutable, serial, initialScreen, effective, ct).ConfigureAwait(false);
+            }
+
+            throw;
+        }
+    }
+
+    private static async Task<ScrcpyVideoProcess> StartCoreAsync(
+        string scrcpyExecutable,
+        string adbExecutable,
+        string serial,
+        Size initialScreen,
+        EmulatorStreamOptions options,
+        CancellationToken ct)
+    {
         var info = new ProcessStartInfo(scrcpyExecutable)
         {
             WorkingDirectory = Path.GetDirectoryName(scrcpyExecutable)!,
@@ -218,7 +265,6 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
             RedirectStandardError = true
         };
         info.Environment["ADB"] = adbExecutable;
-        // Eliminate SDL offscreen SwapChain VSync stall (DWM already VSyncs the desktop thumbnail once)
         info.Environment["SDL_RENDER_VSYNC"] = "0";
 
         foreach (string arg in BuildArguments(serial, initialScreen, options))
@@ -235,7 +281,13 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
         }
         catch
         {
+            string detail = await host.GetDiagnosticTailAsync().ConfigureAwait(false);
             host.Dispose();
+            if (!string.IsNullOrWhiteSpace(detail))
+            {
+                throw new IOException($"实时投屏窗口启动失败：{detail}");
+            }
+
             throw;
         }
     }
@@ -267,6 +319,23 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
 
     public string GetRecentLog() =>
         _outputTask.IsCompletedSuccessfully ? _outputTask.Result : "视频或触控连接已断开";
+
+    private async Task<string> GetDiagnosticTailAsync()
+    {
+        try
+        {
+            string full = await _outputTask.WaitAsync(TimeSpan.FromMilliseconds(400)).ConfigureAwait(false);
+            var errLine = full
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .LastOrDefault(l => l.Contains("ERROR:", StringComparison.OrdinalIgnoreCase) ||
+                                    l.Contains("Exception", StringComparison.OrdinalIgnoreCase));
+            return errLine?.Trim() ?? "";
+        }
+        catch
+        {
+            return "";
+        }
+    }
 
     private async Task WaitForWindowAndPrepareAsync(CancellationToken ct)
     {

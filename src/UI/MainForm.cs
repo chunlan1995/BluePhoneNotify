@@ -270,6 +270,7 @@ internal sealed class MainForm : Form
         };
         _topNavBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
         _topNavBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _topNavBar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _topNavBar.Paint += (_, e) =>
         {
             using var pen = new Pen(ThemePalette.Divider, 1f);
@@ -278,7 +279,7 @@ internal sealed class MainForm : Form
 
         var leftNavFlow = new FlowLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             WrapContents = true,

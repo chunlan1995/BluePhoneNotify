@@ -94,7 +94,7 @@ internal sealed class ModernButton : Button
         int minH = (int)Math.Round((Compact ? 28 : 32) * scale);
         return new Size(
             Math.Max(MinimumSize.Width, text.Width + Padding.Horizontal + 4),
-            Math.Max(minH, text.Height + Padding.Vertical + 4));
+            Math.Max(Math.Max(MinimumSize.Height, minH), text.Height + Padding.Vertical + 4));
     }
 
     protected override void OnMouseEnter(EventArgs e)

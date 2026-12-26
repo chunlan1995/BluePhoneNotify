@@ -151,6 +151,7 @@ internal static class DomainAndParserTests
                     VideoCodec: "h264",
                     LowLatencyEncoder: true));
             Assert.True(audioArgs.Contains("--window-borderless") &&
+                        audioArgs.Contains("--display-id=0") &&
                         audioArgs.Contains("--window-width=720") &&
                         audioArgs.Contains("--window-height=1600") &&
                         audioArgs.Contains("--max-size=1600") &&

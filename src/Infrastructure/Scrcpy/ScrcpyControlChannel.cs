@@ -32,8 +32,10 @@ internal sealed class ScrcpyControlChannel : IControlChannel
     private int _connected;
     private int _disposed;
     private int _pendingWrites;
+    private volatile string _lastServerError = "";
 
     public string Serial { get; private set; } = "";
+    public string LastServerDiagnostic => _lastServerError;
     public bool Connected => Volatile.Read(ref _connected) == 1 && Volatile.Read(ref _disposed) == 0;
     public event Action<string>? Disconnected;
     public event Action<string>? ClipboardReceived;
@@ -71,8 +73,8 @@ internal sealed class ScrcpyControlChannel : IControlChannel
                 $"power_on=false stay_awake={(stayAwake ? "true" : "false")} keep_active=true";
 
             _serverProcess = _adb.StartProcess("-s", serial, "shell", serverCmd);
-            _ = _serverProcess.StandardOutput.ReadToEndAsync();
-            _ = _serverProcess.StandardError.ReadToEndAsync();
+            _ = CaptureServerOutputAsync(_serverProcess.StandardOutput);
+            _ = CaptureServerOutputAsync(_serverProcess.StandardError);
 
             var deadline = DateTime.UtcNow.AddSeconds(8);
             while (DateTime.UtcNow < deadline)
@@ -80,7 +82,8 @@ internal sealed class ScrcpyControlChannel : IControlChannel
                 ct.ThrowIfCancellationRequested();
                 if (_serverProcess.HasExited)
                 {
-                    throw new IOException("手机触控服务启动失败。");
+                    await Task.Delay(60, ct).ConfigureAwait(false);
+                    throw new IOException(FormatControlServerFailure(_lastServerError, "手机触控服务启动失败。"));
                 }
 
                 var candidate = new TcpClient { NoDelay = true, SendTimeout = 200 };
@@ -106,13 +109,57 @@ internal sealed class ScrcpyControlChannel : IControlChannel
                 }
             }
 
-            throw new IOException("连接触控服务超时。");
+            throw new IOException(FormatControlServerFailure(_lastServerError, "连接触控服务超时。"));
         }
         catch
         {
             await DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    private async Task CaptureServerOutputAsync(StreamReader reader)
+    {
+        try
+        {
+            var sb = new StringBuilder();
+            while (await reader.ReadLineAsync().ConfigureAwait(false) is string line)
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                sb.AppendLine(line.Trim());
+                if (sb.Length > 2048)
+                {
+                    sb.Remove(0, sb.Length - 2048);
+                }
+
+                _lastServerError = sb.ToString();
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    internal static string FormatControlServerFailure(string? rawLog, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(rawLog))
+        {
+            return fallback;
+        }
+
+        if (rawLog.Contains("INJECT_EVENTS", StringComparison.OrdinalIgnoreCase) ||
+            rawLog.Contains("SecurityException", StringComparison.OrdinalIgnoreCase) ||
+            rawLog.Contains("Permission", StringComparison.OrdinalIgnoreCase))
+        {
+            return "小米/澎湃OS 等机型需在手机「开发者选项」开启「USB 调试（安全设置）」才能启用鼠标触控与键位控制。";
+        }
+
+        string lastLine = rawLog.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? fallback;
+        return $"{fallback} ({lastLine})";
     }
 
     public void SendTouch(long pointerId, TouchAction action, Point point, Size screenSize)
@@ -431,7 +478,7 @@ internal sealed class ScrcpyControlChannel : IControlChannel
         }
         finally
         {
-            MarkDisconnected("触控连接已断开");
+            MarkDisconnected(FormatControlServerFailure(_lastServerError, "触控连接已断开"));
         }
     }
 

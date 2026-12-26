@@ -28,6 +28,9 @@ internal sealed class FakeScenarioState
     public bool NotificationDenied { get; set; }
     public bool NotificationBadFormat { get; set; }
     public long PhoneClockOffsetMs { get; set; }
+    public string ScreencapPrefixText { get; set; } = "";
+    public bool ScreencapEmpty { get; set; }
+    public string WmSizeOutput { get; set; } = "Physical size: 1080x2400\n";
 
     public ConcurrentQueue<string> RecordedCalls { get; } = new();
 
@@ -199,12 +202,28 @@ internal sealed class FakeAdbClient : IAdbClient
             return Task.FromResult(body);
         }
 
+        if (command == "wm size")
+        {
+            return Task.FromResult(State.WmSizeOutput);
+        }
+
         return Task.FromResult("");
     }
 
     public Task ExecOutToStreamAsync(string serial, IReadOnlyList<string> commandArgs, Stream destination, CancellationToken ct = default, TimeSpan? timeout = null)
     {
         State.Record($"-s {serial} exec-out {string.Join(" ", commandArgs)}");
+        if (State.ScreencapEmpty)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (State.ScreencapPrefixText.Length > 0)
+        {
+            byte[] prefix = System.Text.Encoding.UTF8.GetBytes(State.ScreencapPrefixText);
+            destination.Write(prefix, 0, prefix.Length);
+        }
+
         using var bmp = new Bitmap(1080, 2400);
         bmp.Save(destination, System.Drawing.Imaging.ImageFormat.Png);
         return Task.CompletedTask;
