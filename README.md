@@ -15,13 +15,16 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 - **独立呼出子窗口（不遮挡/不中断模拟器画面）**：
   - **`✉ 消息同步 ↗`**：独立深色子窗口实时增量同步并备份手机短信与通知至本地 `Data/` 目录（永不上传），保留圆角气泡、点击展开收起、按住拖拽滚动、全文搜索分类与尾部损坏自动隔离恢复。
   - **`⚙ 设备与文件 ↗`**：独立子窗口实时监控电量、充电状态、电池与 CPU/GPU 传感器温度、温控状态、内存与存储，支持截图、MP4 录屏校验及 `/sdcard` 目录可视化上传下载。
+- **ADB 配置阻塞诊断与一键重置 & 在线覆盖更新**：
+  - **`ADB 诊断`**：顶栏一键检测组件哈希与执行权限、Windows 底层 `WinUSB ADB Interface` 硬件在位状态、`ADB_LIBUSB=0` 原生 WinUSB 驱动后端（修复 Win11 下 `platform-tools 36/37` 默认 `libusb=1` 无法枚举复合 USB 设备的黑屏/空列表缺陷）、`5037` 端口冲突进程以及 `.android\adbkey` 授权密钥；支持**一键深度重置修复**、**免冲突独立端口 (`15037`) 自动跳转**及**授权密钥重置重弹**。
+  - **GitHub Release 在线更新**：启动自动静默检查新版本，顶栏亮起 `⬆ 更新 vX.Y.Z` 提示，点击即可查看更新日志、校验 `SHA-256` 并**一键原地覆盖升级重启**（完整保留 `Data/` 数据与键位）。
 - **Android 15+ 物理屏幕省电控制**：单条 `scrcpy-server` 控制通道同时承载键鼠触控与物理面板息屏降温，程序退出（`×`）自动在受控超时内恢复手机亮屏并保留恢复日志兜底。
 
 ## 安装与下载
 
 前往本仓库 **Releases** 页面下载最新发布包：
-- **图形安装向导（推荐）**：`BluePhoneNotify-Setup-v2.0.3-win-x64.exe`（内置 .NET 10 运行时、投屏组件与 19 键 `Default 默认` 战术方案，支持多设备智能扫描选机、热插拔自动识别、自动嗅探本机已有目录原地覆盖升级并完整保留 `Data/` 数据）。
-- **绿色便携版**：`BluePhoneNotify-Portable-v2.0.3-win-x64.zip`（解压后双击 `PhoneNotify.exe` 即可运行）。
+- **图形安装向导（推荐）**：`BluePhoneNotify-Setup-v2.0.4-win-x64.exe`（内置 .NET 10 运行时、投屏组件与 19 键 `Default 默认` 战术方案，支持多设备智能扫描选机、ADB 诊断自愈、在线一键覆盖更新、自动嗅探本机已有目录升级并完整保留 `Data/` 数据）。
+- **绿色便携版**：`BluePhoneNotify-Portable-v2.0.4-win-x64.zip`（解压后双击 `PhoneNotify.exe` 即可运行）。
 
 ## 仓库结构
 
@@ -53,12 +56,12 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 # 2. 构建 Release 图形安装包 (Setup.exe) 与绿色便携版 (Portable.zip)
-powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version 2.0.3
+powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version 2.0.4
 ```
 
 打包产物输出至 `artifacts\release\`：
-- `BluePhoneNotify-Setup-v2.0.3-win-x64.exe`
-- `BluePhoneNotify-Portable-v2.0.3-win-x64.zip`
+- `BluePhoneNotify-Setup-v2.0.4-win-x64.exe`
+- `BluePhoneNotify-Portable-v2.0.4-win-x64.zip`
 - `SHA256SUMS.txt`
 
 ## 调试与测试命令

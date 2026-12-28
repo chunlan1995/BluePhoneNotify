@@ -1,17 +1,35 @@
 using System.Diagnostics;
 using System.Text;
 using PhoneNotify.Domain.Parsers;
+using PhoneNotify.Infrastructure.Native;
 
 namespace PhoneNotify.Infrastructure.Adb;
 
 internal sealed class AdbClient : IAdbClient
 {
+    public const int DefaultAdbPort = 5037;
+    public const int FallbackIsolatedPort = 15037;
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(15);
 
     private readonly Func<string> _resolveExecutable;
     private long _lastOfflineReconnectTicks;
+    private long _lastWinUsbDaemonHealTicks;
+    private volatile int _serverPort = DefaultAdbPort;
+    private volatile bool _useLibUsb;
 
     public string ExecutablePath => _resolveExecutable();
+
+    public int ServerPort
+    {
+        get => _serverPort;
+        set => _serverPort = value is >= 1024 and <= 65535 ? value : DefaultAdbPort;
+    }
+
+    public bool UseLibUsb
+    {
+        get => _useLibUsb;
+        set => _useLibUsb = value;
+    }
 
     public AdbClient(string executablePath)
         : this(() => executablePath)
@@ -22,6 +40,9 @@ internal sealed class AdbClient : IAdbClient
     {
         _resolveExecutable = resolveExecutable;
     }
+
+    public Task<AdbRawResult> RunRawAsync(IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan? timeout = null) =>
+        ExecuteCoreAsync(args, ct, timeout);
 
     public async Task<AdbDevicesSnapshot> ScanDevicesAsync(bool recoverOffline = false, CancellationToken ct = default)
     {
@@ -78,27 +99,81 @@ internal sealed class AdbClient : IAdbClient
             ? raw.StandardOutput
             : raw.StandardOutput + "\n" + raw.StandardError;
 
-        // If bundled adb just killed a mismatched external adb server on port 5037, USB transport takes ~350ms to re-enumerate
-        if (combined.Contains("daemon started successfully", StringComparison.OrdinalIgnoreCase) &&
-            AdbDeviceListParser.Parse(raw.StandardOutput).Entries.Count == 0)
+        // 1. If current ADB port (e.g. 5037) is blocked by firewall, WinNAT excluded range, or third-party conflict,
+        //    automatically hop to isolated conflict-free port 15037!
+        if (raw.ExitCode != 0 && IsPortBindOrDaemonConnectFailure(combined))
         {
-            await Task.Delay(400, ct).ConfigureAwait(false);
+            if (_serverPort == DefaultAdbPort)
+            {
+                _serverPort = FallbackIsolatedPort;
+            }
+
+            await ExecuteCoreAsync(["start-server"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+            var hopped = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+            if (hopped.ExitCode == 0)
+            {
+                raw = hopped;
+                combined = hopped.StandardOutput;
+            }
+        }
+
+        // 2. If bundled adb just killed a mismatched external adb server, USB transport takes ~350ms to re-enumerate
+        var parsed = AdbDeviceListParser.Parse(raw.StandardOutput);
+        if (combined.Contains("daemon started successfully", StringComparison.OrdinalIgnoreCase) &&
+            parsed.Entries.Count == 0)
+        {
+            await Task.Delay(450, ct).ConfigureAwait(false);
             var second = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
             if (second.ExitCode == 0)
             {
-                return second.StandardOutput;
+                raw = second;
+                parsed = AdbDeviceListParser.Parse(raw.StandardOutput);
             }
         }
 
         if (raw.ExitCode != 0)
         {
-            // Attempt starting adb daemon once cleanly if daemon startup raced
             await ExecuteCoreAsync(["start-server"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
             return await RunAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
         }
 
+        // 3. CRITICAL WIN11 SELF-HEAL: If adb returned 0 devices, yet Windows SetupAPI sees >= 1 live Android WinUSB ADB
+        //    interface plugged in right now, a pre-existing resident adb daemon was almost certainly started with broken
+        //    ADB_LIBUSB=1 (platform-tools 36/37 default) or hung USB transport -> restart daemon once with ADB_LIBUSB=0!
+        if (parsed.Entries.Count == 0 && WindowsUsbProbe.CountPresentAdbInterfaces() > 0)
+        {
+            long now = Environment.TickCount64;
+            long prev = Interlocked.Read(ref _lastWinUsbDaemonHealTicks);
+            if (now - prev >= 10000 && Interlocked.CompareExchange(ref _lastWinUsbDaemonHealTicks, now, prev) == prev)
+            {
+                try
+                {
+                    await ExecuteCoreAsync(["kill-server"], ct, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                    await Task.Delay(250, ct).ConfigureAwait(false);
+                    await ExecuteCoreAsync(["start-server"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+                    await Task.Delay(450, ct).ConfigureAwait(false);
+                    var healed = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+                    if (healed.ExitCode == 0)
+                    {
+                        return healed.StandardOutput;
+                    }
+                }
+                catch (Exception) when (!ct.IsCancellationRequested)
+                {
+                }
+            }
+        }
+
         return raw.StandardOutput;
     }
+
+    internal static bool IsPortBindOrDaemonConnectFailure(string output) =>
+        output.Contains("cannot bind", StringComparison.OrdinalIgnoreCase) ||
+        output.Contains("10013", StringComparison.OrdinalIgnoreCase) ||
+        output.Contains("10048", StringComparison.OrdinalIgnoreCase) ||
+        output.Contains("Address already in use", StringComparison.OrdinalIgnoreCase) ||
+        output.Contains("cannot connect to daemon", StringComparison.OrdinalIgnoreCase) ||
+        output.Contains("failed to start daemon", StringComparison.OrdinalIgnoreCase);
 
     public Task<string> RunAsync(IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan? timeout = null) =>
         RunCheckedAsync(args, ct, timeout);
@@ -236,6 +311,13 @@ internal sealed class AdbClient : IAdbClient
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8
         };
+
+        // Enforce deterministic ADB USB backend (WinUSB ADB_LIBUSB=0 by default) & clean port, stripping poisoned global vars
+        info.Environment["ADB_LIBUSB"] = _useLibUsb ? "1" : "0";
+        info.Environment["ANDROID_ADB_SERVER_PORT"] = _serverPort.ToString();
+        info.Environment.Remove("ADB_SERVER_SOCKET");
+        info.Environment.Remove("ANDROID_ADB_SERVER_ADDRESS");
+        info.Environment.Remove("ANDROID_SERIAL");
 
         foreach (string arg in args)
         {

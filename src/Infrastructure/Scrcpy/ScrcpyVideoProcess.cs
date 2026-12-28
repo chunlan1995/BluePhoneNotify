@@ -46,7 +46,12 @@ internal sealed class ScrcpyVideoProcessFactory : IVideoProcessFactory
         CancellationToken ct = default)
     {
         string scrcpyExe = _tools.EnsureScrcpy();
-        return await ScrcpyVideoProcess.StartAsync(scrcpyExe, _adb.ExecutablePath, serial, initialScreen, options, ct)
+        var effectiveOpts = (options ?? EmulatorStreamOptions.Default) with
+        {
+            AdbServerPort = _adb.ServerPort,
+            AdbUseLibUsb = _adb.UseLibUsb
+        };
+        return await ScrcpyVideoProcess.StartAsync(scrcpyExe, _adb.ExecutablePath, serial, initialScreen, effectiveOpts, ct)
             .ConfigureAwait(false);
     }
 }
@@ -265,6 +270,10 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
             RedirectStandardError = true
         };
         info.Environment["ADB"] = adbExecutable;
+        info.Environment["ADB_LIBUSB"] = options.AdbUseLibUsb ? "1" : "0";
+        info.Environment["ANDROID_ADB_SERVER_PORT"] = (options.AdbServerPort is >= 1024 and <= 65535 ? options.AdbServerPort : 5037).ToString();
+        info.Environment.Remove("ADB_SERVER_SOCKET");
+        info.Environment.Remove("ANDROID_ADB_SERVER_ADDRESS");
         info.Environment["SDL_RENDER_VSYNC"] = "0";
 
         foreach (string arg in BuildArguments(serial, initialScreen, options))

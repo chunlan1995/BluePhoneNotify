@@ -56,9 +56,34 @@ internal sealed class BundledToolsExtractor
 
     public string EnsureScrcpy()
     {
+        return EnsureScrcpyCore(overwriteExisting: false);
+    }
+
+    public void ForceRepairAll()
+    {
+        Directory.CreateDirectory(_paths.PlatformToolsDirectory);
+        foreach (string name in AdbResources)
+        {
+            string destination = Path.Combine(_paths.PlatformToolsDirectory, name);
+            using var resourceStream = _assembly.GetManifestResourceStream("PhoneNotify." + name)
+                ?? throw new IOException($"缺少内置组件资源：{name}");
+            string temp = destination + ".tmp";
+            using (var output = File.Create(temp))
+            {
+                resourceStream.CopyTo(output);
+            }
+
+            File.Move(temp, destination, overwrite: true);
+        }
+
+        _ = EnsureScrcpyCore(overwriteExisting: true);
+    }
+
+    private string EnsureScrcpyCore(bool overwriteExisting)
+    {
         lock (_scrcpyLock)
         {
-            if (_cachedScrcpyPath != null && File.Exists(_cachedScrcpyPath))
+            if (!overwriteExisting && _cachedScrcpyPath != null && File.Exists(_cachedScrcpyPath))
             {
                 return _cachedScrcpyPath;
             }
@@ -66,7 +91,7 @@ internal sealed class BundledToolsExtractor
             using var stream = _assembly.GetManifestResourceStream("PhoneNotify.scrcpy.zip")
                 ?? throw new IOException("缺少内置投屏组件资源：scrcpy.zip");
             using var zip = new ZipArchive(stream, ZipArchiveMode.Read);
-            ExtractMissing(zip, _paths.ScrcpyDirectory);
+            ExtractMissing(zip, _paths.ScrcpyDirectory, overwriteExisting);
 
             _cachedScrcpyPath = Directory
                 .GetFiles(_paths.ScrcpyDirectory, "scrcpy.exe", SearchOption.AllDirectories)
@@ -75,7 +100,7 @@ internal sealed class BundledToolsExtractor
         }
     }
 
-    public static void ExtractMissing(ZipArchive zip, string directory)
+    public static void ExtractMissing(ZipArchive zip, string directory, bool overwriteExisting = false)
     {
         string root = Path.GetFullPath(directory);
         if (!root.EndsWith(Path.DirectorySeparatorChar))
@@ -99,9 +124,15 @@ internal sealed class BundledToolsExtractor
             }
 
             Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
-            if (!File.Exists(fullPath))
+            if (overwriteExisting || !File.Exists(fullPath))
             {
-                entry.ExtractToFile(fullPath);
+                try
+                {
+                    entry.ExtractToFile(fullPath, overwrite: overwriteExisting);
+                }
+                catch (IOException) when (File.Exists(fullPath))
+                {
+                }
             }
         }
     }

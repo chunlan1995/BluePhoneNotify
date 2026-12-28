@@ -1,12 +1,16 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using PhoneNotify.Application;
 using PhoneNotify.Domain;
 using PhoneNotify.Domain.Parsers;
 using PhoneNotify.Infrastructure.Runtime;
 using PhoneNotify.Infrastructure.Scrcpy;
 using PhoneNotify.Infrastructure.Storage;
+using PhoneNotify.Tests.Fakes;
 
 namespace PhoneNotify.Tests.Suites;
 
@@ -322,14 +326,18 @@ internal static class DomainAndParserTests
             var settingsStore = new EmulatorSettingsStore(Path.Combine(dir.Path, "emulator-settings.json"));
             var defaultSettings = settingsStore.Load();
             Assert.True(defaultSettings.AudioEnabled, "Audio forwarding should default to enabled");
+            Assert.False(defaultSettings.AdbUseLibUsb, "AdbUseLibUsb MUST default to false (ADB_LIBUSB=0 native WinUSB) on Windows 11");
+            Assert.Equal(5037, defaultSettings.AdbServerPort);
             defaultSettings.MaxFps = 120;
             defaultSettings.VideoBitrateMbps = 32;
             defaultSettings.KeyHintOpacityPercent = 999; // clamped to 85
+            defaultSettings.AdbServerPort = 15037;
             settingsStore.Save(defaultSettings);
             var reloadedSettings = settingsStore.Load();
             Assert.Equal(120, reloadedSettings.MaxFps);
             Assert.Equal(32, reloadedSettings.VideoBitrateMbps);
             Assert.Equal(85, reloadedSettings.KeyHintOpacityPercent);
+            Assert.Equal(15037, reloadedSettings.AdbServerPort);
 
             // Simulate legacy mapping-arena.json without DisplayName or new fields
             File.WriteAllText(Path.Combine(dir.Path, "mapping-arena.json"), JsonSerializer.Serialize(new
@@ -384,5 +392,128 @@ internal static class DomainAndParserTests
             store.Delete(renamed);
             Assert.Equal(3, store.ListProfiles().Count);
         });
+
+        runner.Add("Updater & AdbDoctor/GitHub Release version check, SHA-256 verification & Win11 WinUSB block diagnosis", async () =>
+        {
+            Assert.True(AppUpdateService.TryParseReleaseTag("v2.0.5", out var v205) && v205 == new Version(2, 0, 5));
+            Assert.True(AppUpdateService.TryParseReleaseTag("V2.1.0-beta1", out var v210) && v210 == new Version(2, 1, 0));
+
+            // Build synthetic >= 64KB valid PE ('MZ') installer payload & matching SHA256SUMS.txt
+            byte[] fakeExeBytes = new byte[70 * 1024];
+            fakeExeBytes[0] = (byte)'M';
+            fakeExeBytes[1] = (byte)'Z';
+            for (int i = 2; i < fakeExeBytes.Length; i++) fakeExeBytes[i] = (byte)(i % 251);
+            string expectedHash = Convert.ToHexString(SHA256.HashData(fakeExeBytes)).ToLowerInvariant();
+            string sumsContent = $"{expectedHash}  BluePhoneNotify-Setup-v2.0.5-win-x64.exe\n";
+
+            string releaseJson = JsonSerializer.Serialize(new
+            {
+                tag_name = "v2.0.5",
+                name = "BluePhoneNotify v2.0.5",
+                body = "### Fixes\n- ADB Doctor & Auto Updater",
+                html_url = "https://github.com/chunlan1995/BluePhoneNotify/releases/tag/v2.0.5",
+                published_at = "2026-12-28T06:00:00Z",
+                assets = new object[]
+                {
+                    new
+                    {
+                        name = "BluePhoneNotify-Setup-v2.0.5-win-x64.exe",
+                        browser_download_url = "https://example.test/BluePhoneNotify-Setup-v2.0.5-win-x64.exe",
+                        size = fakeExeBytes.Length
+                    },
+                    new
+                    {
+                        name = "SHA256SUMS.txt",
+                        browser_download_url = "https://example.test/SHA256SUMS.txt",
+                        size = sumsContent.Length
+                    }
+                }
+            });
+
+            bool corruptHash = false;
+            using var handler = new StubHttpHandler(req =>
+            {
+                string url = req.RequestUri!.ToString();
+                if (url == AppUpdateService.LatestApiUrl)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(releaseJson, Encoding.UTF8, "application/json")
+                    };
+                }
+
+                if (url.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new ByteArrayContent(fakeExeBytes)
+                    };
+                }
+
+                if (url.EndsWith("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                {
+                    string body = corruptHash
+                        ? new string('0', 64) + "  BluePhoneNotify-Setup-v2.0.5-win-x64.exe\n"
+                        : sumsContent;
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(body, Encoding.UTF8, "text/plain")
+                    };
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+
+            var updaterOld = new AppUpdateService(new Version(2, 0, 4), handler);
+            var checkNew = await updaterOld.CheckForUpdateAsync();
+            Assert.True(checkNew.HasNewVersion, "v2.0.4 must detect v2.0.5 as a newer release");
+            Assert.Equal("BluePhoneNotify-Setup-v2.0.5-win-x64.exe", checkNew.LatestRelease!.SetupExeFileName);
+
+            var updaterSame = new AppUpdateService(new Version(2, 0, 5), handler);
+            Assert.False((await updaterSame.CheckForUpdateAsync()).HasNewVersion, "Same version must report up-to-date");
+
+            string downloaded = await updaterOld.DownloadAndVerifyInstallerAsync(checkNew.LatestRelease!);
+            Assert.True(File.Exists(downloaded), "Verified installer must exist on disk");
+            File.Delete(downloaded);
+
+            corruptHash = true;
+            await Assert.ThrowsAsync<IOException>(
+                () => updaterOld.DownloadAndVerifyInstallerAsync(checkNew.LatestRelease!),
+                "Corrupted SHA-256 checksum must reject update package");
+
+            // Verify AdbDoctorService detects Win11 hardware WinUSB present + 0 ADB devices blockage
+            using var docDir = new TempTestDirectory("adb-doc");
+            var paths = new AppPaths(docDir.Path);
+            Directory.CreateDirectory(paths.PlatformToolsDirectory);
+            File.WriteAllText(paths.AdbExecutablePath, "stub");
+            File.WriteAllText(Path.Combine(paths.PlatformToolsDirectory, "AdbWinApi.dll"), "stub");
+            File.WriteAllText(Path.Combine(paths.PlatformToolsDirectory, "AdbWinUsbApi.dll"), "stub");
+
+            var fakeState = new FakeScenarioState { ConnectedSerials = [] };
+            var fakeAdb = new FakeAdbClient(fakeState);
+            var doctor = new AdbDoctorService(
+                fakeAdb,
+                paths,
+                new BundledToolsExtractor(paths),
+                usbInterfaceProbeOverride: () => ["小米 Xiaomi (VID_2717&PID_FF48) · WinUSB ADB 接口就绪"]);
+
+            var report = await doctor.RunDiagnosticsAsync();
+            Assert.True(report.HasErrors, "Hardware WinUSB present + 0 adb devices must flag blockage error");
+            Assert.True(report.Items.Any(i => i.Severity == AdbCheckSeverity.Error && i.Summary.Contains("被阻塞")),
+                "Doctor report must explain ADB daemon blockage clearly");
+        });
+    }
+
+    private sealed class StubHttpHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+
+        public StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
+        {
+            _responder = responder;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(_responder(request));
     }
 }

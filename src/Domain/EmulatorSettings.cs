@@ -8,7 +8,9 @@ internal sealed record EmulatorStreamOptions(
     int MaxVideoSize = 1600,
     int VideoBitrateMbps = 12,
     string VideoCodec = "h264",
-    bool LowLatencyEncoder = true)
+    bool LowLatencyEncoder = true,
+    int AdbServerPort = 5037,
+    bool AdbUseLibUsb = false)
 {
     public static EmulatorStreamOptions Default { get; } = new();
 }
@@ -40,6 +42,11 @@ internal sealed class EmulatorSettings
     public bool SyncClipboardFromPhone { get; set; } = true;
     public bool TouchScrollFallback { get; set; }
 
+    // Default to native Windows WinUSB backend (ADB_LIBUSB=0) because platform-tools 36/37 libusb=1
+    // fails to enumerate composite MI_01 WINUSB interfaces on Windows 11 24H2/25H2+!
+    public bool AdbUseLibUsb { get; set; }
+    public int AdbServerPort { get; set; } = 5037;
+
     public EmulatorStreamOptions ToStreamOptions()
     {
         Normalize();
@@ -51,7 +58,9 @@ internal sealed class EmulatorSettings
             MaxVideoSize,
             VideoBitrateMbps,
             VideoCodec,
-            LowLatencyEncoder);
+            LowLatencyEncoder,
+            AdbServerPort,
+            AdbUseLibUsb);
     }
 
     public void Normalize()
@@ -82,6 +91,7 @@ internal sealed class EmulatorSettings
         string codec = (VideoCodec ?? "h264").Trim().ToLowerInvariant();
         VideoCodec = SupportedCodecs.Contains(codec) ? codec : "h264";
         KeyHintOpacityPercent = Math.Clamp(KeyHintOpacityPercent, 15, 85);
+        AdbServerPort = AdbServerPort is >= 1024 and <= 65535 ? AdbServerPort : 5037;
     }
 
     public EmulatorSettings Clone() => new()
@@ -100,6 +110,8 @@ internal sealed class EmulatorSettings
         KeyHintOpacityPercent = KeyHintOpacityPercent,
         RightClickBackInBrowse = RightClickBackInBrowse,
         SyncClipboardFromPhone = SyncClipboardFromPhone,
-        TouchScrollFallback = TouchScrollFallback
+        TouchScrollFallback = TouchScrollFallback,
+        AdbUseLibUsb = AdbUseLibUsb,
+        AdbServerPort = AdbServerPort
     };
 }

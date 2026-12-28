@@ -86,6 +86,8 @@ internal static class Program
         var messageSync = new MessageSyncService(adb, messageStore, smsExporter);
         var monitor = new DeviceMonitorService(adb, screenService, messageSync);
         var deviceTools = new DeviceToolsService(adb, paths);
+        var adbDoctor = new AdbDoctorService(adb, paths, extractor);
+        var appUpdater = new AppUpdateService();
 
         WorkbenchView CreateWorkbench()
         {
@@ -107,7 +109,9 @@ internal static class Program
             deviceTools,
             CreateWorkbench,
             showWindowEvent,
-            previewMode);
+            previewMode,
+            adbDoctor,
+            appUpdater);
 
         return new AppHost(mainForm, monitor, screenService, messageSync, deviceTools, channelHub, messageStore, profileStore);
     }

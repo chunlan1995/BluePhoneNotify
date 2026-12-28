@@ -5,6 +5,7 @@ using PhoneNotify.Domain;
 using PhoneNotify.Infrastructure.Native;
 using PhoneNotify.Infrastructure.Runtime;
 using PhoneNotify.UI.DeviceTools;
+using PhoneNotify.UI.Dialogs;
 using PhoneNotify.UI.Messages;
 using PhoneNotify.UI.Theme;
 using PhoneNotify.UI.Windowing;
@@ -85,7 +86,10 @@ internal sealed class MainForm : Form
     private readonly AppPaths _paths;
     private readonly DeviceMonitorService _monitor;
     private readonly WorkbenchView _workbench;
+    private readonly AdbDoctorService? _adbDoctor;
+    private readonly AppUpdateService _appUpdater;
     private readonly bool _previewMode;
+    private UpdateCheckResult? _cachedUpdateCheck;
 
     private readonly Panel _shell;
     private readonly TableLayoutPanel _topNavBar;
@@ -97,10 +101,11 @@ internal sealed class MainForm : Form
 
     private readonly ModernButton _inboxPopupButton;
     private readonly ModernButton _toolsPopupButton;
+    private readonly ModernButton _updateButton;
     private readonly StatusPillBadge _topStatusPill = new()
     {
         BackColor = ThemePalette.Sidebar,
-        Margin = new Padding(0, 3, 8, 0)
+        Margin = new Padding(0, 3, 5, 0)
     };
 
     private readonly Label _statusLabel = new()
@@ -196,11 +201,15 @@ internal sealed class MainForm : Form
         DeviceToolsService toolsService,
         Func<WorkbenchView> workbenchFactory,
         EventWaitHandle? showWindowEvent = null,
-        bool previewMode = false)
+        bool previewMode = false,
+        AdbDoctorService? adbDoctor = null,
+        AppUpdateService? appUpdater = null)
     {
         _paths = paths;
         _monitor = monitor;
         _previewMode = previewMode;
+        _adbDoctor = adbDoctor;
+        _appUpdater = appUpdater ?? new AppUpdateService();
 
         _windowDrag = new WindowDragController(this);
         _workbench = workbenchFactory();
@@ -264,7 +273,7 @@ internal sealed class MainForm : Form
             ColumnCount = 2,
             RowCount = 1,
             BackColor = ThemePalette.Sidebar,
-            Padding = new Padding(ScaleDpi(10), ScaleDpi(5), ScaleDpi(8), ScaleDpi(6)),
+            Padding = new Padding(ScaleDpi(7), ScaleDpi(5), ScaleDpi(7), ScaleDpi(6)),
             Margin = Padding.Empty
         };
         _topNavBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
@@ -289,9 +298,9 @@ internal sealed class MainForm : Form
 
         var brandEmblem = new Panel
         {
-            Size = new Size(ScaleDpi(22), ScaleDpi(22)),
+            Size = new Size(ScaleDpi(20), ScaleDpi(20)),
             BackColor = ThemePalette.Sidebar,
-            Margin = new Padding(ScaleDpi(2), ScaleDpi(3), ScaleDpi(6), 0)
+            Margin = new Padding(ScaleDpi(1), ScaleDpi(4), ScaleDpi(5), 0)
         };
         brandEmblem.Paint += (_, e) => BrandVisuals.DrawEmblem(e.Graphics, new RectangleF(1f, 1f, brandEmblem.Width - 2f, brandEmblem.Height - 2f));
 
@@ -299,14 +308,18 @@ internal sealed class MainForm : Form
         {
             Text = "PhoneNotify",
             AutoSize = true,
-            Font = Typography.SectionTitle,
+            Font = Typography.BodyBold,
             ForeColor = ThemePalette.Text,
             BackColor = ThemePalette.Sidebar,
-            Margin = new Padding(0, ScaleDpi(3), ScaleDpi(8), ScaleDpi(2))
+            Margin = new Padding(0, ScaleDpi(5), ScaleDpi(5), ScaleDpi(2))
         };
 
         _inboxPopupButton = ModernButton.Create("✉ 消息同步 ↗", compact: true);
         _toolsPopupButton = ModernButton.Create("⚙ 设备与文件 ↗", compact: true);
+        _inboxPopupButton.Padding = new Padding(ScaleDpi(7), ScaleDpi(4), ScaleDpi(7), ScaleDpi(4));
+        _inboxPopupButton.Margin = new Padding(0, 0, ScaleDpi(3), 0);
+        _toolsPopupButton.Padding = new Padding(ScaleDpi(7), ScaleDpi(4), ScaleDpi(7), ScaleDpi(4));
+        _toolsPopupButton.Margin = Padding.Empty;
         leftNavFlow.Controls.AddRange([brandEmblem, brand, _inboxPopupButton, _toolsPopupButton]);
 
         var rightNavFlow = new FlowLayoutPanel
@@ -320,15 +333,28 @@ internal sealed class MainForm : Form
             Padding = Padding.Empty
         };
 
+        _topStatusPill.Margin = new Padding(0, 3, ScaleDpi(3), 0);
         _topStatusPill.SetBadge("待连接", ThemePalette.Muted);
 
-        var trayHideBtn = ModernButton.Create("隐藏托盘", compact: true);
+        _updateButton = ModernButton.Create("更新", compact: true);
+        _updateButton.StyleKind = ButtonStyleKind.Subtle;
+        _updateButton.BackColor = ThemePalette.Sidebar;
+        _updateButton.Padding = new Padding(ScaleDpi(6), ScaleDpi(4), ScaleDpi(6), ScaleDpi(4));
+        _updateButton.Margin = new Padding(0, 0, ScaleDpi(2), 0);
+        _updateButton.Click += (_, _) => OpenAppUpdateDialog();
+
+        var trayHideBtn = ModernButton.Create("托盘", compact: true);
         trayHideBtn.StyleKind = ButtonStyleKind.Subtle;
         trayHideBtn.BackColor = ThemePalette.Sidebar;
+        trayHideBtn.Padding = new Padding(ScaleDpi(6), ScaleDpi(4), ScaleDpi(6), ScaleDpi(4));
         trayHideBtn.Margin = Padding.Empty;
         trayHideBtn.Click += (_, _) => HideToTray();
 
-        rightNavFlow.Controls.AddRange([_topStatusPill, trayHideBtn]);
+        var topTip = new ToolTip();
+        topTip.SetToolTip(_updateButton, "检查 GitHub Release 新版本并一键原地覆盖更新");
+        topTip.SetToolTip(trayHideBtn, "最小化隐藏到右下角系统托盘");
+
+        rightNavFlow.Controls.AddRange([_topStatusPill, _updateButton, trayHideBtn]);
 
         _topNavBar.Controls.Add(leftNavFlow, 0, 0);
         _topNavBar.Controls.Add(rightNavFlow, 1, 0);
@@ -361,6 +387,8 @@ internal sealed class MainForm : Form
         _trayMenu.Items.Add("显示手机模拟器", null, (_, _) => BringToFrontFromTray());
         _trayMenu.Items.Add("打开消息同步窗口", null, (_, _) => OpenMessagesWindow(showWindow: true));
         _trayMenu.Items.Add("打开设备与文件窗口", null, (_, _) => OpenDeviceToolsWindow(showWindow: true));
+        _trayMenu.Items.Add("ADB 配置检测与重置…", null, (_, _) => OpenAdbDoctorDialog());
+        _trayMenu.Items.Add("检查版本更新…", null, (_, _) => OpenAppUpdateDialog());
         _trayMenu.Items.Add(new ToolStripSeparator());
         _trayMenu.Items.Add("退出程序", null, (_, _) => Close());
         ThemeApplier.Apply(_trayMenu);
@@ -383,6 +411,67 @@ internal sealed class MainForm : Form
         Shown += OnMainFormShown;
 
         ThemeApplier.Apply(this);
+    }
+
+    public void OpenAdbDoctorDialog()
+    {
+        if (_adbDoctor == null)
+        {
+            return;
+        }
+
+        _workbench.Controller.ExitPlayModeIfActive();
+        BringToFrontFromTray();
+        using var dialog = new AdbDoctorDialog(
+            _adbDoctor,
+            _workbench.Controller,
+            () =>
+            {
+                _monitor.NotifyUsbHotPlugEvent();
+                _workbench.NotifyUsbHotPlugEvent();
+            });
+        dialog.ShowDialog(this);
+    }
+
+    public void OpenAppUpdateDialog()
+    {
+        _workbench.Controller.ExitPlayModeIfActive();
+        BringToFrontFromTray();
+        using var dialog = new AppUpdateDialog(
+            _appUpdater,
+            _cachedUpdateCheck,
+            () =>
+            {
+                _forceExitConfirmed = true;
+                Close();
+            });
+        dialog.ShowDialog(this);
+    }
+
+    private void StartBackgroundUpdateProbe()
+    {
+        UiAsyncHelper.RunSafe(this, async () =>
+        {
+            await Task.Delay(2500);
+            if (IsDisposed || _previewMode)
+            {
+                return;
+            }
+
+            var check = await _appUpdater.CheckForUpdateAsync();
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            _cachedUpdateCheck = check;
+            if (check.HasNewVersion && check.LatestRelease != null)
+            {
+                _updateButton.Text = $"⬆ 更新 v{check.LatestRelease.ParsedVersion}";
+                _updateButton.StyleKind = ButtonStyleKind.Success;
+                _updateButton.Invalidate();
+            }
+        });
     }
 
     public SecondaryFeatureForm OpenMessagesWindow(bool showWindow = true)
@@ -460,6 +549,7 @@ internal sealed class MainForm : Form
         _workbench.ToggleFullScreenRequested += ToggleFullScreen;
         _workbench.SnapAspectRatioRequested += () => SnapToPhoneAspectRatio(userInitiated: true);
         _workbench.EditDrawerToggled += OnEditDrawerToggled;
+        _workbench.OpenAdbDoctorRequested += OpenAdbDoctorDialog;
         _workbench.PhoneOrientationApplied += () =>
         {
             if (!_fullScreen && _workbench.Controller.Settings.AutoSnapAspectRatio)
@@ -1021,6 +1111,7 @@ internal sealed class MainForm : Form
 
         _monitor.Start();
         _workbench.StartDeviceHotPlugMonitoring();
+        StartBackgroundUpdateProbe();
     }
 
     private void HideToTray()

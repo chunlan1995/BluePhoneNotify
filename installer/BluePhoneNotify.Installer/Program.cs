@@ -20,7 +20,9 @@ internal static class SetupProgram
     {
         bool silent = args.Contains("--silent", StringComparer.OrdinalIgnoreCase);
         bool noShortcuts = args.Contains("--no-shortcuts", StringComparer.OrdinalIgnoreCase);
+        bool preserveShortcuts = args.Contains("--preserve-shortcuts", StringComparer.OrdinalIgnoreCase);
         bool noLaunch = args.Contains("--no-launch", StringComparer.OrdinalIgnoreCase);
+        int waitPid = 0;
 
         var detectedDirs = InstallLocationDetector.DetectCandidates();
         string installDir = detectedDirs.FirstOrDefault() ?? InstallLocationDetector.DefaultCleanInstallDir;
@@ -35,20 +37,36 @@ internal static class SetupProgram
             {
                 installDir = Path.GetFullPath(args[++i].Trim('"'));
             }
+            else if (args[i].StartsWith("--wait-pid=", StringComparison.OrdinalIgnoreCase) &&
+                     int.TryParse(args[i]["--wait-pid=".Length..], out int parsedPid))
+            {
+                waitPid = parsedPid;
+            }
         }
 
-        string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.0.3";
+        string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.0.4";
 
         if (silent)
         {
             try
             {
+                if (waitPid > 0)
+                {
+                    InstallEngine.WaitForProcessGracefulExit(waitPid, timeoutMs: 6000);
+                }
+
+                string desktopLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "BluePhoneNotify.lnk");
+                string startLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "BluePhoneNotify", "BluePhoneNotify.lnk");
+                bool makeDesktop = !noShortcuts && (!preserveShortcuts || File.Exists(desktopLnk));
+                bool makeStart = !noShortcuts && (!preserveShortcuts || File.Exists(startLnk));
+                bool regUninstall = !noShortcuts && (!preserveShortcuts || InstallEngine.HasExistingUninstallRegistration());
+
                 InstallEngine.PerformInstall(
                     installDir,
                     version,
-                    createDesktopShortcut: !noShortcuts,
-                    createStartMenuShortcut: !noShortcuts,
-                    registerUninstall: !noShortcuts,
+                    createDesktopShortcut: makeDesktop,
+                    createStartMenuShortcut: makeStart,
+                    registerUninstall: regUninstall,
                     progress: null);
                 if (!noLaunch)
                 {
@@ -402,7 +420,7 @@ internal static class InstallEngine
                 }
 
                 Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                entry.ExtractToFile(destination, overwrite: !isUnderData);
+                ExtractEntryWithRetry(entry, destination, overwrite: !isUnderData);
 
                 int pct = 25 + (int)Math.Round(index * 50.0 / total);
                 progress?.Invoke(pct, $"正在写入：{entry.Name}");
@@ -435,6 +453,47 @@ internal static class InstallEngine
         }
 
         progress?.Invoke(100, "✓ 安装/升级完成！");
+    }
+
+    public static void WaitForProcessGracefulExit(int pid, int timeoutMs)
+    {
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            proc.WaitForExit(timeoutMs);
+        }
+        catch
+        {
+        }
+    }
+
+    public static bool HasExistingUninstallRegistration()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(SetupProgram.UninstallRegPath);
+            return key != null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void ExtractEntryWithRetry(ZipArchiveEntry entry, string destination, bool overwrite)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                entry.ExtractToFile(destination, overwrite);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 14)
+            {
+                Thread.Sleep(250);
+            }
+        }
     }
 
     public static void LaunchInstalledApp(string targetDir)

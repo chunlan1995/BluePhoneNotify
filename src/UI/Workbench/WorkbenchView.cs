@@ -162,7 +162,8 @@ internal sealed class WorkbenchView : UserControl
     private readonly ModernButton _hudToggle = ModernButton.Create("键位提示 · F12", compact: true);
     private readonly ModernButton _captureToggle = ModernButton.Create("▶ 开始游玩 · F8", primary: true, compact: true);
 
-    private readonly ModernComboBox _deviceBox = new() { Width = 172 };
+    private readonly ModernButton _deviceBoxAdbBtn = ModernButton.Create("ADB诊断", compact: true);
+    private readonly ModernComboBox _deviceBox = new() { Width = 162 };
     private readonly ModernButton _scanDevicesButton = ModernButton.Create("扫描", compact: true);
     private readonly ModernButton _audioToggle = ModernButton.Create("声音: 开", compact: true);
     private readonly ModernButton _qualityButton = ModernButton.Create("60FPS · 1600P ▾", compact: true);
@@ -264,6 +265,7 @@ internal sealed class WorkbenchView : UserControl
     public event Action<bool>? AlwaysOnTopChanged;
     public event Action? PhoneOrientationApplied;
     public event Action<bool, int>? EditDrawerToggled;
+    public event Action? OpenAdbDoctorRequested;
 
     public WorkbenchView(WorkbenchController controller)
     {
@@ -399,9 +401,10 @@ internal sealed class WorkbenchView : UserControl
         });
         var refreshBtn = CreateAsyncButton("刷新", () => _controller.RefreshPictureAsync());
 
-        _deviceBox.Width = ScaleDpi(172);
+        _deviceBox.Width = ScaleDpi(162);
         _deviceBox.Margin = new Padding(0, 1, ScaleDpi(4), 0);
         _scanDevicesButton.StyleKind = ButtonStyleKind.Subtle;
+        _deviceBoxAdbBtn.StyleKind = ButtonStyleKind.Subtle;
         _audioToggle.StyleKind = ButtonStyleKind.Subtle;
         _qualityButton.StyleKind = ButtonStyleKind.Subtle;
         _imeToggleButton.StyleKind = ButtonStyleKind.Subtle;
@@ -420,13 +423,14 @@ internal sealed class WorkbenchView : UserControl
 
         _viewHint.SetToolTip(_deviceBox, "选择要连接或切换的手机设备（自动过滤重复 mDNS 干扰项，支持多设备秒切）");
         _viewHint.SetToolTip(_scanDevicesButton, "立即重新扫描 USB / 无线调试手机，并自动修复离线 (Offline) 连接");
+        _viewHint.SetToolTip(_deviceBoxAdbBtn, "打开 ADB 配置阻塞检测、端口防冲突切换与一键重置修复向导");
         _viewHint.SetToolTip(_viewFitButton, "恢复适配窗口；Ctrl+Shift+滚轮缩放本地视口，Ctrl+滚轮在手机内双指缩放。");
         _viewHint.SetToolTip(_hudToggle, "游玩模式下显示半透明按键提示浮层（快捷键 F12）");
         _viewHint.SetToolTip(_imeToggleButton, "点击手机输入框即可直接用电脑输入法原生打字；也可展开此快捷条粘贴长文本 (Ctrl+Shift+I)");
         _viewHint.SetToolTip(_snapRatioButton, "自动消除画面四周黑边，贴合当前手机横竖屏比例");
 
         _utilityBar.Controls.AddRange([
-            _deviceBox, _scanDevicesButton, connectBtn, disconnectBtn, refreshBtn,
+            _deviceBox, _scanDevicesButton, _deviceBoxAdbBtn, connectBtn, disconnectBtn, refreshBtn,
             CreatePillSeparator(),
             _audioToggle, _qualityButton, _imeToggleButton,
             CreatePillSeparator(),
@@ -1649,6 +1653,7 @@ internal sealed class WorkbenchView : UserControl
                 () => _controller.ScanDevicesAndAutoConnectAsync(manualRescan: true, autoConnectIfIdle: true),
                 err => _statusLabel.Text = err.Message);
         };
+        _deviceBoxAdbBtn.Click += (_, _) => OpenAdbDoctorRequested?.Invoke();
 
         _profileBox.SelectedIndexChanged += (_, _) =>
         {

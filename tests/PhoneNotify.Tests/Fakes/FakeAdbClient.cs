@@ -60,6 +60,8 @@ internal sealed class FakeAdbClient : IAdbClient
 {
     public FakeScenarioState State { get; }
     public string ExecutablePath => "fake-adb.exe";
+    public int ServerPort { get; set; } = 5037;
+    public bool UseLibUsb { get; set; }
 
     public FakeAdbClient(FakeScenarioState? state = null)
     {
@@ -111,6 +113,13 @@ internal sealed class FakeAdbClient : IAdbClient
         string command = string.Join(" ", args);
         State.Record(command);
         return Task.FromResult("");
+    }
+
+    public Task<AdbRawResult> RunRawAsync(IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan? timeout = null)
+    {
+        string command = string.Join(" ", args);
+        State.Record(command);
+        return Task.FromResult(new AdbRawResult(0, "", ""));
     }
 
     public Task<string> RunForDeviceAsync(string serial, IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan? timeout = null)

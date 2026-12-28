@@ -10,11 +10,15 @@ internal sealed record AdbRawResult(int ExitCode, string StandardOutput, string 
 internal interface IAdbClient
 {
     string ExecutablePath { get; }
+    int ServerPort { get; set; }
+    bool UseLibUsb { get; set; }
 
     Task<AdbDevicesSnapshot> ScanDevicesAsync(bool recoverOffline = false, CancellationToken ct = default);
     Task<string> ResolveTargetDeviceAsync(string? preferredSerial = null, CancellationToken ct = default);
     Task<AdbDevicesResult> ListUsbDevicesAsync(CancellationToken ct = default);
     Task<string> GetSingleUsbDeviceAsync(CancellationToken ct = default);
+
+    Task<AdbRawResult> RunRawAsync(IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan? timeout = null);
 
     Task<string> RunAsync(IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan? timeout = null);
     Task<string> RunForDeviceAsync(string serial, IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan? timeout = null);
