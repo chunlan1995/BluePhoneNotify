@@ -20,8 +20,8 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 ## 安装与下载
 
 前往本仓库 **Releases** 页面下载最新发布包：
-- **图形安装向导（推荐）**：`BluePhoneNotify-Setup-v2.0.2-win-x64.exe`（内置 .NET 10 运行时、投屏组件与 19 键 `Default 默认` 战术方案，支持自动嗅探本机已有安装/便携目录原地覆盖升级、完整保留 `Data/` 数据与键位，并提供标准 Windows 应用卸载）。
-- **绿色便携版**：`BluePhoneNotify-Portable-v2.0.2-win-x64.zip`（解压后双击 `PhoneNotify.exe` 即可运行）。
+- **图形安装向导（推荐）**：`BluePhoneNotify-Setup-v2.0.3-win-x64.exe`（内置 .NET 10 运行时、投屏组件与 19 键 `Default 默认` 战术方案，支持多设备智能扫描选机、热插拔自动识别、自动嗅探本机已有目录原地覆盖升级并完整保留 `Data/` 数据）。
+- **绿色便携版**：`BluePhoneNotify-Portable-v2.0.3-win-x64.zip`（解压后双击 `PhoneNotify.exe` 即可运行）。
 
 ## 仓库结构
 
@@ -53,12 +53,12 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 # 2. 构建 Release 图形安装包 (Setup.exe) 与绿色便携版 (Portable.zip)
-powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version 2.0.2
+powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version 2.0.3
 ```
 
 打包产物输出至 `artifacts\release\`：
-- `BluePhoneNotify-Setup-v2.0.2-win-x64.exe`
-- `BluePhoneNotify-Portable-v2.0.2-win-x64.zip`
+- `BluePhoneNotify-Setup-v2.0.3-win-x64.exe`
+- `BluePhoneNotify-Portable-v2.0.3-win-x64.zip`
 - `SHA256SUMS.txt`
 
 ## 调试与测试命令

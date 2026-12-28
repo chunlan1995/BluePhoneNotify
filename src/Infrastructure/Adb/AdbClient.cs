@@ -1,17 +1,15 @@
 using System.Diagnostics;
 using System.Text;
-using System.Text.RegularExpressions;
+using PhoneNotify.Domain.Parsers;
 
 namespace PhoneNotify.Infrastructure.Adb;
 
-internal sealed partial class AdbClient : IAdbClient
+internal sealed class AdbClient : IAdbClient
 {
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(15);
 
     private readonly Func<string> _resolveExecutable;
-
-    [GeneratedRegex(@"^(\S+)\s+device(?:\s+.*)?$", RegexOptions.Multiline)]
-    private static partial Regex DeviceLineRegex();
+    private long _lastOfflineReconnectTicks;
 
     public string ExecutablePath => _resolveExecutable();
 
@@ -25,29 +23,81 @@ internal sealed partial class AdbClient : IAdbClient
         _resolveExecutable = resolveExecutable;
     }
 
-    public async Task<AdbDevicesResult> ListUsbDevicesAsync(CancellationToken ct = default)
+    public async Task<AdbDevicesSnapshot> ScanDevicesAsync(bool recoverOffline = false, CancellationToken ct = default)
     {
-        string output = await RunAsync(["devices", "-l"], ct).ConfigureAwait(false);
-        var serials = DeviceLineRegex()
-            .Matches(output)
-            .Select(m => m.Groups[1].Value)
-            .Where(s => !s.StartsWith("emulator-", StringComparison.Ordinal) && !s.Contains(':'))
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
+        string output = await QueryDevicesOutputWithDaemonRetryAsync(ct).ConfigureAwait(false);
+        var snapshot = AdbDeviceListParser.Parse(output);
 
-        bool unauthorized = output.Contains("unauthorized", StringComparison.OrdinalIgnoreCase);
-        return new AdbDevicesResult(serials, unauthorized);
-    }
-
-    public async Task<string> GetSingleUsbDeviceAsync(CancellationToken ct = default)
-    {
-        var result = await ListUsbDevicesAsync(ct).ConfigureAwait(false);
-        if (result.UsbSerials.Count != 1)
+        if (recoverOffline && snapshot.HasOffline)
         {
-            throw new IOException("请只连接一台已授权的 USB 手机。");
+            long now = Environment.TickCount64;
+            long prev = Interlocked.Read(ref _lastOfflineReconnectTicks);
+            if (now - prev >= 3500 && Interlocked.CompareExchange(ref _lastOfflineReconnectTicks, now, prev) == prev)
+            {
+                try
+                {
+                    await ExecuteCoreAsync(["reconnect", "offline"], ct, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                    await Task.Delay(450, ct).ConfigureAwait(false);
+                    output = await QueryDevicesOutputWithDaemonRetryAsync(ct).ConfigureAwait(false);
+                    snapshot = AdbDeviceListParser.Parse(output);
+                }
+                catch (Exception) when (!ct.IsCancellationRequested)
+                {
+                }
+            }
         }
 
-        return result.UsbSerials[0];
+        return snapshot;
+    }
+
+    public async Task<string> ResolveTargetDeviceAsync(string? preferredSerial = null, CancellationToken ct = default)
+    {
+        var snapshot = await ScanDevicesAsync(recoverOffline: true, ct).ConfigureAwait(false);
+        var target = snapshot.PickBestTarget(preferredSerial);
+        if (target != null)
+        {
+            return target.Serial;
+        }
+
+        throw new IOException(snapshot.DescribeWhyNoReadyDevice(preferredSerial));
+    }
+
+    public async Task<AdbDevicesResult> ListUsbDevicesAsync(CancellationToken ct = default)
+    {
+        var snapshot = await ScanDevicesAsync(recoverOffline: false, ct).ConfigureAwait(false);
+        return new AdbDevicesResult(snapshot.AuthorizedUsbSerials, snapshot.HasUnauthorized);
+    }
+
+    public Task<string> GetSingleUsbDeviceAsync(CancellationToken ct = default) =>
+        ResolveTargetDeviceAsync(preferredSerial: null, ct);
+
+    private async Task<string> QueryDevicesOutputWithDaemonRetryAsync(CancellationToken ct)
+    {
+        var raw = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        string combined = string.IsNullOrWhiteSpace(raw.StandardError)
+            ? raw.StandardOutput
+            : raw.StandardOutput + "\n" + raw.StandardError;
+
+        // If bundled adb just killed a mismatched external adb server on port 5037, USB transport takes ~350ms to re-enumerate
+        if (combined.Contains("daemon started successfully", StringComparison.OrdinalIgnoreCase) &&
+            AdbDeviceListParser.Parse(raw.StandardOutput).Entries.Count == 0)
+        {
+            await Task.Delay(400, ct).ConfigureAwait(false);
+            var second = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+            if (second.ExitCode == 0)
+            {
+                return second.StandardOutput;
+            }
+        }
+
+        if (raw.ExitCode != 0)
+        {
+            // Attempt starting adb daemon once cleanly if daemon startup raced
+            await ExecuteCoreAsync(["start-server"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+            return await RunAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+        }
+
+        return raw.StandardOutput;
     }
 
     public Task<string> RunAsync(IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan? timeout = null) =>

@@ -35,6 +35,7 @@ internal static class NativeMethods
     public const int WmLButtonUp = 0x0202;
     public const int WmMouseWheel = 0x020A;
     public const int WmCaptureChanged = 0x0215;
+    public const int WmDeviceChange = 0x0219;
     public const int WmEnterSizeMove = 0x0231;
     public const int WmExitSizeMove = 0x0232;
 

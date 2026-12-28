@@ -33,6 +33,16 @@ internal sealed class WorkbenchController : IAsyncDisposable
     private string _lastSentClipboard = "";
     private readonly Lock _pasteQueueLock = new();
     private readonly StringBuilder _pendingPasteText = new();
+    private readonly Dictionary<string, string> _friendlyNames = new(StringComparer.Ordinal);
+    private IReadOnlyList<AdbDeviceEntry> _discoveredDevices = [];
+    private string? _preferredSerial;
+    private string? _pendingAuthSerial;
+    private int _scanningDevices;
+    private string _lastIdleDiscoveryDiag = "";
+    private string _lastFailedAutoSerial = "";
+    private int _autoConnectFailCount;
+    private long _lastAutoConnectAttemptMs;
+    private bool _userManuallyDisconnected;
     private bool _pastePacerActive;
     private int _pasteMinIntervalMs = 65;
 
@@ -61,6 +71,8 @@ internal sealed class WorkbenchController : IAsyncDisposable
     public IntPtr VideoWindowHandle => _video?.WindowHandle ?? IntPtr.Zero;
     public bool IsActiveProfileBuiltIn => GameProfileStore.IsBuiltIn(ActiveDescriptor.Id);
     public string ConnectedSerial => _connectedSerial;
+    public string? PreferredSerial => _preferredSerial;
+    public IReadOnlyList<AdbDeviceEntry> DiscoveredDevices => _discoveredDevices;
     public DeviceToolsService DeviceTools => _deviceTools;
 
     public Func<string, bool, Task>? SharedPhysicalScreenControl { get; set; }
@@ -77,6 +89,8 @@ internal sealed class WorkbenchController : IAsyncDisposable
     public event Action? ProfilesChanged;
     public event Action? SettingsChanged;
     public event Action<string>? PhoneClipboardReceived;
+    public event Action? DevicesChanged;
+    public event Action<string?>? PreferredSerialChanged;
 
     public WorkbenchController(
         IAdbClient adb,
@@ -96,6 +110,7 @@ internal sealed class WorkbenchController : IAsyncDisposable
         _previewMode = previewMode;
         _settingsStore = settingsStore ?? new EmulatorSettingsStore(paths.EmulatorSettingsPath);
         _deviceTools = deviceTools ?? new DeviceToolsService(adb, paths);
+        _deviceTools.PreferredSerialProvider = () => !string.IsNullOrWhiteSpace(_connectedSerial) ? _connectedSerial : _preferredSerial;
 
         Settings = _previewMode ? new EmulatorSettings() : _settingsStore.Load();
         Profiles = _profileStore.ListProfiles();
@@ -678,7 +693,7 @@ internal sealed class WorkbenchController : IAsyncDisposable
     {
         string serial = _connectedSerial.Length > 0
             ? _connectedSerial
-            : await _adb.GetSingleUsbDeviceAsync(ct);
+            : await _adb.ResolveTargetDeviceAsync(_preferredSerial, ct);
         string saved = await _deviceTools.CaptureScreenshotAsync(serial, ct);
         StatusChanged?.Invoke("截图已保存：" + saved);
         return saved;
@@ -694,7 +709,7 @@ internal sealed class WorkbenchController : IAsyncDisposable
 
         string serial = _connectedSerial.Length > 0
             ? _connectedSerial
-            : await _adb.GetSingleUsbDeviceAsync(ct);
+            : await _adb.ResolveTargetDeviceAsync(_preferredSerial, ct);
 
         var apks = files.Where(f => string.Equals(Path.GetExtension(f), ".apk", StringComparison.OrdinalIgnoreCase)).ToArray();
         var regular = files.Except(apks, StringComparer.OrdinalIgnoreCase).ToArray();
@@ -721,6 +736,230 @@ internal sealed class WorkbenchController : IAsyncDisposable
         }
     }
 
+    public void ResetAutoConnectBackoff()
+    {
+        _autoConnectFailCount = 0;
+        _lastAutoConnectAttemptMs = 0;
+        _lastFailedAutoSerial = "";
+        _userManuallyDisconnected = false;
+    }
+
+    public async Task SelectDeviceAsync(string serial, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(serial) || _closing)
+        {
+            return;
+        }
+
+        _preferredSerial = serial;
+        PreferredSerialChanged?.Invoke(_preferredSerial);
+        ResetAutoConnectBackoff();
+        DevicesChanged?.Invoke();
+
+        if (IsStreaming && !string.Equals(_connectedSerial, serial, StringComparison.Ordinal))
+        {
+            ExitPlayModeIfActive();
+            await StopStreamAsync();
+        }
+
+        var match = _discoveredDevices.FirstOrDefault(d => string.Equals(d.Serial, serial, StringComparison.Ordinal));
+        if (match != null && !match.IsReady)
+        {
+            await ScanDevicesAndAutoConnectAsync(manualRescan: true, autoConnectIfIdle: true, ct);
+            return;
+        }
+
+        if (!IsStreaming && !_busy)
+        {
+            await StartStreamAsync(ct);
+        }
+    }
+
+    public async Task<AdbDevicesSnapshot> ScanDevicesAndAutoConnectAsync(
+        bool manualRescan = false,
+        bool autoConnectIfIdle = true,
+        CancellationToken ct = default)
+    {
+        if (_previewMode || _closing)
+        {
+            return new AdbDevicesSnapshot(_discoveredDevices);
+        }
+
+        if (manualRescan)
+        {
+            ResetAutoConnectBackoff();
+        }
+
+        if (Interlocked.CompareExchange(ref _scanningDevices, 1, 0) != 0)
+        {
+            return new AdbDevicesSnapshot(_discoveredDevices);
+        }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdownCts.Token);
+        var token = linked.Token;
+
+        try
+        {
+            var raw = await _adb.ScanDevicesAsync(recoverOffline: manualRescan || !IsStreaming, token);
+
+            // Query human-friendly retail model name (e.g. "Xiaomi 17 Pro Max") once per authorized device
+            foreach (var dev in raw.Entries.Where(e => e.IsReady))
+            {
+                bool known;
+                lock (_friendlyNames)
+                {
+                    known = _friendlyNames.ContainsKey(dev.Serial);
+                }
+
+                if (!known)
+                {
+                    string friendly = await TryQueryFriendlyDeviceNameAsync(dev.Serial, token);
+                    if (!string.IsNullOrWhiteSpace(friendly))
+                    {
+                        lock (_friendlyNames)
+                        {
+                            _friendlyNames[dev.Serial] = friendly;
+                        }
+                    }
+                }
+            }
+
+            List<AdbDeviceEntry> enrichedList;
+            lock (_friendlyNames)
+            {
+                enrichedList = raw.Entries
+                    .Select(e => _friendlyNames.TryGetValue(e.Serial, out string? fn) ? e with { FriendlyName = fn } : e)
+                    .ToList();
+            }
+
+            var snapshot = new AdbDevicesSnapshot(enrichedList);
+            _discoveredDevices = snapshot.Entries;
+
+            // If user just plugged in a phone and tapped "Allow USB debugging" on it, prioritize that newly authorized phone!
+            if (!string.IsNullOrWhiteSpace(_pendingAuthSerial) &&
+                snapshot.Entries.Any(e => e.IsReady && string.Equals(e.Serial, _pendingAuthSerial, StringComparison.Ordinal)))
+            {
+                _preferredSerial = _pendingAuthSerial;
+                _pendingAuthSerial = null;
+                PreferredSerialChanged?.Invoke(_preferredSerial);
+            }
+
+            var currentUnauth = snapshot.Entries.FirstOrDefault(e =>
+                e.Transport == AdbTransportKind.Usb && e.State is AdbDeviceState.Unauthorized or AdbDeviceState.Connecting);
+            if (currentUnauth != null)
+            {
+                _pendingAuthSerial = currentUnauth.Serial;
+            }
+
+            // Keep PreferredSerial valid or automatically adopt best ready USB/Wireless device
+            bool preferredStillPresent = !string.IsNullOrWhiteSpace(_preferredSerial) &&
+                                         snapshot.Entries.Any(e => string.Equals(e.Serial, _preferredSerial, StringComparison.Ordinal));
+            var autoBest = snapshot.PickBestTarget(_preferredSerial, allowEmulatorWithoutExplicitSelection: false);
+
+            if (!preferredStillPresent && autoBest != null)
+            {
+                _preferredSerial = autoBest.Serial;
+                PreferredSerialChanged?.Invoke(_preferredSerial);
+            }
+            else if (preferredStillPresent && !string.IsNullOrWhiteSpace(_preferredSerial))
+            {
+                // If previously selected entry was unauthorized/offline and a USB phone is now ready, prefer ready target
+                var currentChosen = snapshot.Entries.First(e => string.Equals(e.Serial, _preferredSerial, StringComparison.Ordinal));
+                if (!currentChosen.IsReady && autoBest != null)
+                {
+                    _preferredSerial = autoBest.Serial;
+                    PreferredSerialChanged?.Invoke(_preferredSerial);
+                }
+            }
+
+            DevicesChanged?.Invoke();
+
+            var explicitReady = !string.IsNullOrWhiteSpace(_preferredSerial)
+                ? snapshot.Entries.FirstOrDefault(e => e.IsReady && string.Equals(e.Serial, _preferredSerial, StringComparison.Ordinal))
+                : null;
+            var connectCandidate = explicitReady ?? autoBest;
+
+            if (connectCandidate != null)
+            {
+                _lastIdleDiscoveryDiag = "";
+                bool allowAuto = autoConnectIfIdle && (manualRescan || !_userManuallyDisconnected);
+                if (allowAuto && !IsStreaming && !_busy && !_closing)
+                {
+                    long now = Environment.TickCount64;
+                    bool throttled = !manualRescan &&
+                                     string.Equals(_lastFailedAutoSerial, connectCandidate.Serial, StringComparison.Ordinal) &&
+                                     _autoConnectFailCount > 0 &&
+                                     now - _lastAutoConnectAttemptMs < Math.Min(12000, _autoConnectFailCount * 3000);
+                    if (!throttled)
+                    {
+                        _lastAutoConnectAttemptMs = now;
+                        try
+                        {
+                            await StartStreamAsync(token);
+                            ResetAutoConnectBackoff();
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            _lastFailedAutoSerial = connectCandidate.Serial;
+                            _autoConnectFailCount++;
+                            StatusChanged?.Invoke("自动连接重试中：" + ex.Message);
+                        }
+                    }
+                }
+                else if (manualRescan && IsStreaming)
+                {
+                    StatusChanged?.Invoke($"已扫描到 {_discoveredDevices.Count} 台设备 · 当前已连接「{connectCandidate.EffectiveName}」。");
+                }
+            }
+            else if (!IsStreaming && !_busy)
+            {
+                // All ready phones unplugged -> re-arm auto-connect for the next time user plugs a phone back in!
+                _userManuallyDisconnected = false;
+                string diag = snapshot.DescribeWhyNoReadyDevice(_preferredSerial);
+                if (manualRescan || !string.Equals(_lastIdleDiscoveryDiag, diag, StringComparison.Ordinal))
+                {
+                    _lastIdleDiscoveryDiag = diag;
+                    StatusChanged?.Invoke(diag);
+                }
+            }
+
+            return snapshot;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            if (manualRescan || !IsStreaming)
+            {
+                StatusChanged?.Invoke("扫描手机失败：" + e.Message);
+            }
+
+            return new AdbDevicesSnapshot(_discoveredDevices);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _scanningDevices, 0);
+        }
+    }
+
+    private async Task<string> TryQueryFriendlyDeviceNameAsync(string serial, CancellationToken ct)
+    {
+        foreach (string prop in new[] { "ro.product.marketname", "ro.vendor.oplus.market.name", "ro.config.marketing_name", "ro.product.model" })
+        {
+            try
+            {
+                string val = (await _adb.ShellAsync(serial, "getprop " + prop, ct, TimeSpan.FromSeconds(2)).ConfigureAwait(false)).Trim();
+                if (!string.IsNullOrWhiteSpace(val))
+                {
+                    return val;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return "";
+    }
+
     public async Task EnsureSessionAsync(CancellationToken ct = default)
     {
         if (_previewMode || _closing || _busy || IsStreaming)
@@ -728,15 +967,7 @@ internal sealed class WorkbenchController : IAsyncDisposable
             return;
         }
 
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdownCts.Token);
-        try
-        {
-            await StartStreamAsync(linked.Token);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            StatusChanged?.Invoke("等待连接手机：" + e.Message);
-        }
+        await ScanDevicesAndAutoConnectAsync(manualRescan: false, autoConnectIfIdle: true, ct);
     }
 
     public async Task<bool> RefreshPictureAsync(bool silentOnNoDevice = false, CancellationToken ct = default)
@@ -759,7 +990,7 @@ internal sealed class WorkbenchController : IAsyncDisposable
         _busy = true;
         try
         {
-            _connectedSerial = await _adb.GetSingleUsbDeviceAsync(ct);
+            _connectedSerial = await _adb.ResolveTargetDeviceAsync(_preferredSerial, ct);
             using var bytes = new MemoryStream();
             await _adb.ExecOutToStreamAsync(_connectedSerial, ["screencap", "-p"], bytes, ct);
 
@@ -813,12 +1044,18 @@ internal sealed class WorkbenchController : IAsyncDisposable
         var token = linked.Token;
 
         _busy = true;
+        _userManuallyDisconnected = false;
         _viewOnlyStream = false;
         _viewOnlyHint = "";
         try
         {
             ActiveProfile.Validate();
-            _connectedSerial = await _adb.GetSingleUsbDeviceAsync(token);
+            _connectedSerial = await _adb.ResolveTargetDeviceAsync(_preferredSerial, token);
+            if (!string.Equals(_preferredSerial, _connectedSerial, StringComparison.Ordinal))
+            {
+                _preferredSerial = _connectedSerial;
+                PreferredSerialChanged?.Invoke(_preferredSerial);
+            }
 
             var fastSize = await TryResolveScreenSizeFastAsync(_connectedSerial, token);
             if (!fastSize.IsEmpty)
@@ -869,8 +1106,10 @@ internal sealed class WorkbenchController : IAsyncDisposable
             }
             else
             {
+                string devTitle = _discoveredDevices.FirstOrDefault(d => d.Serial == _connectedSerial)?.EffectiveName ?? "";
+                string devPrefix = string.IsNullOrWhiteSpace(devTitle) ? "模拟器已连接" : $"已连接 {devTitle}";
                 string audioBadge = Settings.AudioEnabled ? "声音已开启" : "已静音";
-                StatusChanged?.Invoke($"模拟器已连接 ({Settings.MaxFps}FPS · {audioBadge}) · 右键返回 · 滚轮滑动 · F8 游玩");
+                StatusChanged?.Invoke($"{devPrefix} ({Settings.MaxFps}FPS · {audioBadge}) · 点击画面可直接中文打字 · F8 游玩");
             }
         }
         catch (Exception)
@@ -1067,8 +1306,13 @@ internal sealed class WorkbenchController : IAsyncDisposable
         }
     }
 
-    public async Task StopStreamAsync()
+    public async Task StopStreamAsync(bool userInitiated = false)
     {
+        if (userInitiated)
+        {
+            _userManuallyDisconnected = true;
+        }
+
         lock (_pasteQueueLock)
         {
             _pendingPasteText.Clear();

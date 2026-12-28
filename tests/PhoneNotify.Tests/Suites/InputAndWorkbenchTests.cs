@@ -340,6 +340,55 @@ internal static class InputAndWorkbenchTests
                 "连接失败");
             Assert.True(hyperOsMsg.Contains("USB 调试（安全设置）"), "HyperOS INJECT_EVENTS denial must give clear Chinese guidance");
 
+            // Verify multi-transport mDNS deduplication, hot-plug (open app first -> plug phone -> authorize -> auto-stream), and multi-device switching!
+            var hotPlugState = new FakeScenarioState
+            {
+                MarketName = "Xiaomi 17 Pro Max",
+                RawDevicesOutputOverride = "List of devices attached\n\n"
+            };
+            var hotPlugAdb = new FakeAdbClient(hotPlugState);
+            await using var hotPlugController = new WorkbenchController(
+                hotPlugAdb,
+                new FakeVideoProcessFactory(),
+                hub,
+                new GameProfileStore(paths.DataDirectory),
+                paths,
+                previewMode: false);
+
+            // Stage 1: App opened before any phone is plugged in
+            string lastHotPlugStatus = "";
+            hotPlugController.StatusChanged += s => lastHotPlugStatus = s;
+            await hotPlugController.ScanDevicesAndAutoConnectAsync();
+            Assert.False(hotPlugController.IsStreaming);
+            Assert.True(lastHotPlugStatus.Contains("未扫描到手机"), "0-device startup must show clear cable/USB-debugging hint instead of 'only connect 1 phone'");
+
+            // Stage 2: Phone plugged in, waiting for user to tap 'Allow USB debugging' on phone screen
+            hotPlugState.RawDevicesOutputOverride =
+                "List of devices attached\n" +
+                "xm17-usb               unauthorized transport_id:1\n";
+            await hotPlugController.ScanDevicesAndAutoConnectAsync();
+            Assert.False(hotPlugController.IsStreaming);
+            Assert.Equal(1, hotPlugController.DiscoveredDevices.Count);
+            Assert.Equal(AdbDeviceState.Unauthorized, hotPlugController.DiscoveredDevices[0].State);
+            Assert.True(lastHotPlugStatus.Contains("允许 USB 调试"), "Unauthorized hot-plugged phone must prompt user to tap Allow on phone");
+
+            // Stage 3: User taps Allow; phone also has Android 11+ Wireless mDNS TLS entry AND local MuMu/Android emulator running!
+            hotPlugState.RawDevicesOutputOverride =
+                "List of devices attached\n" +
+                "127.0.0.1:16384        device product:mumu model:MuMu transport_id:9\n" +
+                "adb-xm17-usb-9xYz._adb-tls-connect._tcp device product:popsicle model:2509FPN0BC transport_id:2\n" +
+                "xm17-usb               device product:popsicle model:2509FPN0BC transport_id:1\n" +
+                "second-usb             device product:husky model:Pixel_8_Pro transport_id:3\n";
+            await hotPlugController.ScanDevicesAndAutoConnectAsync();
+            Assert.True(hotPlugController.IsStreaming, "Hot-plugged phone must auto-connect even when wireless mDNS, emulator, and a second phone exist!");
+            Assert.Equal("xm17-usb", hotPlugController.ConnectedSerial);
+            Assert.Equal("Xiaomi 17 Pro Max", hotPlugController.DiscoveredDevices.First(d => d.Serial == "xm17-usb").EffectiveName);
+
+            // Stage 4: User switches to second USB phone from Device Selector dropdown
+            await hotPlugController.SelectDeviceAsync("second-usb");
+            Assert.True(hotPlugController.IsStreaming);
+            Assert.Equal("second-usb", hotPlugController.ConnectedSerial);
+
             // Verify special keys (Tab, CapsLock, Arrows, Enter) capture via ProcessHostCmdKey & 1-click Play toggle stability
             using var view = new WorkbenchView(controller);
             view.Size = new Size(1200, 720);

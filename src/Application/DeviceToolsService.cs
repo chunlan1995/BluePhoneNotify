@@ -150,6 +150,8 @@ internal sealed class DeviceToolsService
     private readonly IAdbClient _adb;
     private readonly AppPaths _paths;
 
+    public Func<string?>? PreferredSerialProvider { get; set; }
+
     public DeviceToolsService(IAdbClient adb, AppPaths paths)
     {
         _adb = adb;
@@ -159,7 +161,7 @@ internal sealed class DeviceToolsService
     public string CapturesDirectory => _paths.EnsureCapturesDirectory();
 
     public Task<string> GetSingleDeviceAsync(CancellationToken ct = default) =>
-        _adb.GetSingleUsbDeviceAsync(ct);
+        _adb.ResolveTargetDeviceAsync(PreferredSerialProvider?.Invoke(), ct);
 
     public async Task<DeviceStatusMetrics> ReadStatusAsync(string serial, CancellationToken ct = default)
     {

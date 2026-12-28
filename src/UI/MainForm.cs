@@ -175,7 +175,6 @@ internal sealed class MainForm : Form
     private FormWindowState _savedWindowState = FormWindowState.Normal;
     private Rectangle _savedBounds;
     private int _appliedEditWidthDelta;
-    private string? _lastAutoConnectSerial;
     private bool _forceExitConfirmed;
     private bool _finishingExit;
     private bool _exitReady;
@@ -473,8 +472,17 @@ internal sealed class MainForm : Form
             UpdateWindowTitle();
             RefreshTopStatusPill();
         };
-        _workbench.Controller.VideoAttached += () => UiAsyncHelper.MarshalToUi(this, RefreshTopStatusPill);
+        _workbench.Controller.VideoAttached += () => UiAsyncHelper.MarshalToUi(this, () =>
+        {
+            RefreshTopStatusPill();
+            if (!_fullScreen && _workbench.Controller.Settings.AutoSnapAspectRatio)
+            {
+                SnapToPhoneAspectRatio(userInitiated: false);
+            }
+        });
         _workbench.Controller.SessionStopped += () => UiAsyncHelper.MarshalToUi(this, RefreshTopStatusPill);
+        _workbench.Controller.DevicesChanged += () => UiAsyncHelper.MarshalToUi(this, RefreshTopStatusPill);
+        _workbench.Controller.PreferredSerialChanged += serial => _monitor.PreferredSerial = serial;
 
         HandleCreated += (_, _) => _workbench.RawInput.Register(Handle);
         Move += (_, _) => _workbench.QueueFitLive();
@@ -708,6 +716,12 @@ internal sealed class MainForm : Form
                 _workbench.ForceReleaseOnDeactivate();
             }
         }
+        else if (m.Msg == NativeMethods.WmDeviceChange && !_previewMode)
+        {
+            // Immediately react when user hot-plugs a USB phone or switches USB mode after opening the app!
+            _monitor.NotifyUsbHotPlugEvent();
+            _workbench.NotifyUsbHotPlugEvent();
+        }
 
         if (!_fullScreen && _windowDrag.HandleMessage(ref m))
         {
@@ -843,17 +857,34 @@ internal sealed class MainForm : Form
         }
 
         string text = _screenStateLabel.Text;
-        if (text.Contains("已关闭", StringComparison.Ordinal))
+        var discovered = _workbench.Controller.DiscoveredDevices;
+        if (_workbench.Controller.IsStreaming)
         {
-            _topStatusPill.SetBadge("已息屏", ThemePalette.Accent, ThemePalette.AccentSoft, Color.FromArgb(65, 95, 155));
+            if (text.Contains("已关闭", StringComparison.Ordinal))
+            {
+                _topStatusPill.SetBadge("已息屏", ThemePalette.Accent, ThemePalette.AccentSoft, Color.FromArgb(65, 95, 155));
+            }
+            else
+            {
+                string? activeName = discovered.FirstOrDefault(d => d.Serial == _workbench.Controller.ConnectedSerial)?.EffectiveName;
+                string badge = string.IsNullOrWhiteSpace(activeName) ? "手机已连接" : activeName;
+                _topStatusPill.SetBadge(badge, ThemePalette.Success, ThemePalette.Surface, ThemePalette.BorderSubtle);
+            }
+
+            return;
         }
-        else if (text.Contains("亮屏", StringComparison.Ordinal) || _workbench.Controller.IsStreaming)
+
+        if (discovered.Any(d => d.State == Domain.Parsers.AdbDeviceState.Unauthorized))
         {
-            _topStatusPill.SetBadge("手机已连接", ThemePalette.Success, ThemePalette.Surface, ThemePalette.BorderSubtle);
+            _topStatusPill.SetBadge("待手机授权", ThemePalette.Warning, ThemePalette.WarningSurface, ThemePalette.WarningBorder);
         }
-        else if (text.Contains("失败", StringComparison.Ordinal))
+        else if (discovered.Any(d => d.State == Domain.Parsers.AdbDeviceState.Offline))
         {
-            _topStatusPill.SetBadge("屏幕异常", ThemePalette.Warning, ThemePalette.WarningSurface, ThemePalette.WarningBorder);
+            _topStatusPill.SetBadge("手机离线", ThemePalette.Warning, ThemePalette.WarningSurface, ThemePalette.WarningBorder);
+        }
+        else if (text.Contains("亮屏", StringComparison.Ordinal) || discovered.Any(d => d.IsReady))
+        {
+            _topStatusPill.SetBadge("手机就绪", ThemePalette.Success, ThemePalette.Surface, ThemePalette.BorderSubtle);
         }
         else
         {
@@ -897,19 +928,13 @@ internal sealed class MainForm : Form
         _panelOnButton.Enabled = state.ControlsEnabled;
         ConfigureWorkbenchScreenDelegates(_workbench);
 
-        string? serial = _monitor.SingleConnectedSerial;
-        if (serial == null)
+        if (!_previewMode &&
+            Visible &&
+            WindowState != FormWindowState.Minimized &&
+            !_workbench.Controller.IsStreaming &&
+            !_workbench.Controller.IsBusy &&
+            _monitor.SingleConnectedSerial != null)
         {
-            _lastAutoConnectSerial = null;
-        }
-        else if (!_previewMode &&
-                 Visible &&
-                 WindowState != FormWindowState.Minimized &&
-                 !_workbench.Controller.IsStreaming &&
-                 !_workbench.Controller.IsBusy &&
-                 !string.Equals(_lastAutoConnectSerial, serial, StringComparison.Ordinal))
-        {
-            _lastAutoConnectSerial = serial;
             StartEmulatorAutoConnect();
         }
     }
@@ -995,7 +1020,7 @@ internal sealed class MainForm : Form
         }
 
         _monitor.Start();
-        StartEmulatorAutoConnect();
+        _workbench.StartDeviceHotPlugMonitoring();
     }
 
     private void HideToTray()

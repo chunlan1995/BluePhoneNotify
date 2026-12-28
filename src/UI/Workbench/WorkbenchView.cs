@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Drawing.Drawing2D;
 using PhoneNotify.Application;
 using PhoneNotify.Domain;
+using PhoneNotify.Domain.Parsers;
 using PhoneNotify.Infrastructure.Native;
 using PhoneNotify.UI.Theme;
 
@@ -161,6 +162,8 @@ internal sealed class WorkbenchView : UserControl
     private readonly ModernButton _hudToggle = ModernButton.Create("键位提示 · F12", compact: true);
     private readonly ModernButton _captureToggle = ModernButton.Create("▶ 开始游玩 · F8", primary: true, compact: true);
 
+    private readonly ModernComboBox _deviceBox = new() { Width = 172 };
+    private readonly ModernButton _scanDevicesButton = ModernButton.Create("扫描", compact: true);
     private readonly ModernButton _audioToggle = ModernButton.Create("声音: 开", compact: true);
     private readonly ModernButton _qualityButton = ModernButton.Create("60FPS · 1600P ▾", compact: true);
     private readonly ContextMenuStrip _qualityMenu = new();
@@ -204,6 +207,9 @@ internal sealed class WorkbenchView : UserControl
     private readonly System.Windows.Forms.Timer _inputTimer = new() { Interval = 4 };
     private readonly System.Windows.Forms.Timer _healthTimer = new() { Interval = 250 };
     private readonly System.Windows.Forms.Timer _autoSaveTimer = new() { Interval = 250 };
+    private readonly System.Windows.Forms.Timer _hotPlugWatchTimer = new() { Interval = 1600 };
+    private bool _syncingDevices;
+    private int _hotPlugPulseGeneration;
     private long _lastDragInspectorSyncMs;
     private long _lastF8HotkeyMs;
     private long _lastF12HotkeyMs;
@@ -247,6 +253,8 @@ internal sealed class WorkbenchView : UserControl
     internal MappingOverlayForm? OverlayWindow => _overlay;
     internal IntPtr OverlayHandle => _overlay is { IsDisposed: false, IsHandleCreated: true } ? _overlay.Handle : IntPtr.Zero;
     internal ModernButton CaptureToggleButton => _captureToggle;
+    internal ModernComboBox DeviceSelectorBox => _deviceBox;
+    internal ModernButton ScanDevicesButton => _scanDevicesButton;
     public string PhysicalScreenText => _physicalScreenLabel.Text;
     public string StatusText => _statusLabel.Text;
     public bool IsDockRecording => _dockRecording != null;
@@ -376,16 +384,24 @@ internal sealed class WorkbenchView : UserControl
             Margin = Padding.Empty
         };
 
-        var connectBtn = CreateAsyncButton("连接", () => _controller.StartStreamAsync());
+        var connectBtn = CreateAsyncButton("连接", async () =>
+        {
+            _controller.ResetAutoConnectBackoff();
+            await _controller.ScanDevicesAndAutoConnectAsync(manualRescan: true, autoConnectIfIdle: false);
+            await _controller.StartStreamAsync();
+        });
         var disconnectBtn = CreateAsyncButton("断开", async () =>
         {
             if (!_controller.IsSwiping)
             {
-                await _controller.StopStreamAsync();
+                await _controller.StopStreamAsync(userInitiated: true);
             }
         });
         var refreshBtn = CreateAsyncButton("刷新", () => _controller.RefreshPictureAsync());
 
+        _deviceBox.Width = ScaleDpi(172);
+        _deviceBox.Margin = new Padding(0, 1, ScaleDpi(4), 0);
+        _scanDevicesButton.StyleKind = ButtonStyleKind.Subtle;
         _audioToggle.StyleKind = ButtonStyleKind.Subtle;
         _qualityButton.StyleKind = ButtonStyleKind.Subtle;
         _imeToggleButton.StyleKind = ButtonStyleKind.Subtle;
@@ -402,13 +418,15 @@ internal sealed class WorkbenchView : UserControl
         zoomIn.Click += (_, _) => _controller.ZoomAt(_canvas.ClientSize, _controller.ViewZoom * 1.15f, CanvasCenter());
         _viewFitButton.Click += (_, _) => _controller.FitViewport();
 
+        _viewHint.SetToolTip(_deviceBox, "选择要连接或切换的手机设备（自动过滤重复 mDNS 干扰项，支持多设备秒切）");
+        _viewHint.SetToolTip(_scanDevicesButton, "立即重新扫描 USB / 无线调试手机，并自动修复离线 (Offline) 连接");
         _viewHint.SetToolTip(_viewFitButton, "恢复适配窗口；Ctrl+Shift+滚轮缩放本地视口，Ctrl+滚轮在手机内双指缩放。");
         _viewHint.SetToolTip(_hudToggle, "游玩模式下显示半透明按键提示浮层（快捷键 F12）");
         _viewHint.SetToolTip(_imeToggleButton, "点击手机输入框即可直接用电脑输入法原生打字；也可展开此快捷条粘贴长文本 (Ctrl+Shift+I)");
         _viewHint.SetToolTip(_snapRatioButton, "自动消除画面四周黑边，贴合当前手机横竖屏比例");
 
         _utilityBar.Controls.AddRange([
-            connectBtn, disconnectBtn, refreshBtn,
+            _deviceBox, _scanDevicesButton, connectBtn, disconnectBtn, refreshBtn,
             CreatePillSeparator(),
             _audioToggle, _qualityButton, _imeToggleButton,
             CreatePillSeparator(),
@@ -563,11 +581,60 @@ internal sealed class WorkbenchView : UserControl
             _autoSaveTimer.Stop();
             FlushAutoSaveWithFeedback();
         };
+        _hotPlugWatchTimer.Tick += (_, _) =>
+        {
+            if (!_controller.IsPreviewMode && Visible && !_controller.IsStreaming && !_controller.IsBusy)
+            {
+                UiAsyncHelper.RunSafe(this, () => _controller.ScanDevicesAndAutoConnectAsync(manualRescan: false, autoConnectIfIdle: true));
+            }
+        };
 
         RefreshProfileCombo();
+        RefreshDeviceCombo();
         SyncSettingsToToolbar();
         SyncEditorPanels();
         ThemeApplier.Apply(this);
+        if (!_controller.IsPreviewMode)
+        {
+            _hotPlugWatchTimer.Start();
+        }
+    }
+
+    public void StartDeviceHotPlugMonitoring()
+    {
+        if (_controller.IsPreviewMode || IsDisposed)
+        {
+            return;
+        }
+
+        _hotPlugWatchTimer.Start();
+        NotifyUsbHotPlugEvent();
+    }
+
+    public void NotifyUsbHotPlugEvent()
+    {
+        if (_controller.IsPreviewMode || IsDisposed)
+        {
+            return;
+        }
+
+        _controller.ResetAutoConnectBackoff();
+        int gen = Interlocked.Increment(ref _hotPlugPulseGeneration);
+
+        // Pulse scans across 0.2s, 1.1s, and 2.5s to catch composite USB MTP/ADB interface enumeration & HyperOS mode switches!
+        UiAsyncHelper.RunSafe(this, async () =>
+        {
+            foreach (int delayMs in new[] { 200, 900, 1400 })
+            {
+                await Task.Delay(delayMs);
+                if (IsDisposed || gen != Volatile.Read(ref _hotPlugPulseGeneration))
+                {
+                    return;
+                }
+
+                await _controller.ScanDevicesAndAutoConnectAsync(manualRescan: false, autoConnectIfIdle: true);
+            }
+        });
     }
 
     protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
@@ -903,6 +970,7 @@ internal sealed class WorkbenchView : UserControl
         _inputTimer.Stop();
         _healthTimer.Stop();
         _autoSaveTimer.Stop();
+        _hotPlugWatchTimer.Stop();
         _controller.AutoSaveIfDirty();
         ResetLocalPointerState();
         _overlay?.ClearAndHideImmediately();
@@ -1550,10 +1618,38 @@ internal sealed class WorkbenchView : UserControl
             SyncEditorPanels();
             InvalidateOverlays();
         });
+        _controller.DevicesChanged += () => UiAsyncHelper.MarshalToUi(this, RefreshDeviceCombo);
     }
 
     private void WireToolbarEvents()
     {
+        _deviceBox.SelectedIndexChanged += (_, _) =>
+        {
+            if (_syncingDevices || _deviceBox.SelectedItem is not DeviceComboItem { Entry: { } entry })
+            {
+                return;
+            }
+
+            if (string.Equals(entry.Serial, _controller.ConnectedSerial, StringComparison.Ordinal) && _controller.IsStreaming)
+            {
+                return;
+            }
+
+            UiAsyncHelper.RunSafe(
+                this,
+                () => _controller.SelectDeviceAsync(entry.Serial),
+                err => _statusLabel.Text = err.Message);
+        };
+
+        _scanDevicesButton.Click += (_, _) =>
+        {
+            _statusLabel.Text = "正在扫描手机与调试通道…";
+            UiAsyncHelper.RunSafe(
+                this,
+                () => _controller.ScanDevicesAndAutoConnectAsync(manualRescan: true, autoConnectIfIdle: true),
+                err => _statusLabel.Text = err.Message);
+        };
+
         _profileBox.SelectedIndexChanged += (_, _) =>
         {
             if (_syncingProfiles || _profileBox.SelectedItem is not GameProfileDescriptor descriptor)
@@ -3027,6 +3123,57 @@ internal sealed class WorkbenchView : UserControl
         _editorPanel.Sync(_controller.ActiveProfile, _controller.ActiveDescriptor.DisplayName, _selectedTarget, _selectedBindingIndex);
     }
 
+    private sealed record DeviceComboItem(AdbDeviceEntry? Entry, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
+    private void RefreshDeviceCombo()
+    {
+        _syncingDevices = true;
+        try
+        {
+            _deviceBox.Items.Clear();
+            if (_controller.IsPreviewMode && _controller.DiscoveredDevices.Count == 0)
+            {
+                _deviceBox.Items.Add(new DeviceComboItem(null, "预览手机 (USB)"));
+                _deviceBox.SelectedIndex = 0;
+                return;
+            }
+
+            var devices = _controller.DiscoveredDevices;
+            if (devices.Count == 0)
+            {
+                _deviceBox.Items.Add(new DeviceComboItem(null, "未检测到手机 · 点扫描"));
+                _deviceBox.SelectedIndex = 0;
+                return;
+            }
+
+            bool showShortSerial = devices.Count > 1;
+            int selectedIdx = 0;
+            string? targetSerial = !string.IsNullOrWhiteSpace(_controller.ConnectedSerial)
+                ? _controller.ConnectedSerial
+                : _controller.PreferredSerial;
+
+            for (int i = 0; i < devices.Count; i++)
+            {
+                var d = devices[i];
+                _deviceBox.Items.Add(new DeviceComboItem(d, d.FormatSelectorText(showShortSerial)));
+                if (!string.IsNullOrWhiteSpace(targetSerial) &&
+                    string.Equals(d.Serial, targetSerial, StringComparison.Ordinal))
+                {
+                    selectedIdx = i;
+                }
+            }
+
+            _deviceBox.SelectedIndex = selectedIdx;
+        }
+        finally
+        {
+            _syncingDevices = false;
+        }
+    }
+
     private void RefreshProfileCombo()
     {
         _syncingProfiles = true;
@@ -3242,6 +3389,8 @@ internal sealed class WorkbenchView : UserControl
             _healthTimer.Dispose();
             _autoSaveTimer.Stop();
             _autoSaveTimer.Dispose();
+            _hotPlugWatchTimer.Stop();
+            _hotPlugWatchTimer.Dispose();
             _controller.AutoSaveIfDirty();
             ResetLocalPointerState();
             _rawInput.Dispose();

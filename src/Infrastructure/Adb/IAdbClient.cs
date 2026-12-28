@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using PhoneNotify.Domain.Parsers;
 
 namespace PhoneNotify.Infrastructure.Adb;
 
@@ -10,6 +11,8 @@ internal interface IAdbClient
 {
     string ExecutablePath { get; }
 
+    Task<AdbDevicesSnapshot> ScanDevicesAsync(bool recoverOffline = false, CancellationToken ct = default);
+    Task<string> ResolveTargetDeviceAsync(string? preferredSerial = null, CancellationToken ct = default);
     Task<AdbDevicesResult> ListUsbDevicesAsync(CancellationToken ct = default);
     Task<string> GetSingleUsbDeviceAsync(CancellationToken ct = default);
 

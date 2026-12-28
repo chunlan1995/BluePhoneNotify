@@ -16,14 +16,21 @@ internal sealed class DeviceMonitorService : IAsyncDisposable
     private readonly MessageSyncService _messageSync;
     private readonly StartupScreenPolicy _startupPolicy = new();
     private readonly Dictionary<string, int> _sdkCache = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _wakeSignal = new(0, 1);
     private readonly object _lock = new();
 
     private CancellationTokenSource? _cts;
     private Task? _loopTask;
     private long _screenQueryGeneration;
     private volatile bool _autoScreenOffEnabled = true;
+    private volatile string? _preferredSerial;
 
     public string? SingleConnectedSerial => _startupPolicy.CurrentSerial;
+    public string? PreferredSerial
+    {
+        get => _preferredSerial;
+        set => _preferredSerial = value;
+    }
     public bool SupportsShellPanelControl { get; private set; }
     public bool AutoScreenOffEnabled
     {
@@ -57,10 +64,28 @@ internal sealed class DeviceMonitorService : IAsyncDisposable
         _loopTask = Task.Run(() => RunLoopAsync(_cts.Token));
     }
 
+    public void NotifyUsbHotPlugEvent()
+    {
+        try
+        {
+            if (_wakeSignal.CurrentCount == 0)
+            {
+                _wakeSignal.Release();
+            }
+        }
+        catch (SemaphoreFullException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
     public void RequestFullSmsResync()
     {
         _messageSync.RequestFullSmsResync();
         StatusChanged?.Invoke("正在重新读取全部短信…");
+        NotifyUsbHotPlugEvent();
     }
 
     public int? GetCachedSdkVersion(string serial)
@@ -142,6 +167,7 @@ internal sealed class DeviceMonitorService : IAsyncDisposable
         }
 
         await _screenService.DisposeAsync().ConfigureAwait(false);
+        _wakeSignal.Dispose();
     }
 
     internal async Task RunSingleIterationAsync(CancellationToken ct)
@@ -161,18 +187,32 @@ internal sealed class DeviceMonitorService : IAsyncDisposable
             states.Add("屏幕恢复待重试：" + e.Message);
         }
 
-        string? singleSerial = devices.UsbSerials.Count == 1 ? devices.UsbSerials[0] : null;
-        _startupPolicy.UpdateDevice(singleSerial);
+        string? preferred = _preferredSerial;
+        string? activeSerial = null;
+        if (devices.UsbSerials.Count == 1)
+        {
+            activeSerial = devices.UsbSerials[0];
+        }
+        else if (devices.UsbSerials.Count > 1)
+        {
+            activeSerial = !string.IsNullOrWhiteSpace(preferred) && devices.UsbSerials.Contains(preferred, StringComparer.Ordinal)
+                ? preferred
+                : devices.UsbSerials[0];
+        }
 
-        if (singleSerial == null)
+        _startupPolicy.UpdateDevice(activeSerial);
+
+        if (activeSerial == null)
         {
             SupportsShellPanelControl = false;
-            string text = devices.UsbSerials.Count > 1 ? "屏幕控制：请只连接一台手机" : "物理屏幕：未连接";
+            string text = devices.HasUnauthorized
+                ? "物理屏幕：待手机允许 USB 调试"
+                : "物理屏幕：未连接";
             ScreenStateChanged?.Invoke(new ScreenBannerState(null, false, false, text));
         }
         else
         {
-            await PollSingleDeviceScreenAsync(singleSerial, recovered, ct).ConfigureAwait(false);
+            await PollSingleDeviceScreenAsync(activeSerial, recovered, ct).ConfigureAwait(false);
         }
 
         var syncResult = await _messageSync.SyncDevicesAsync(
@@ -240,7 +280,14 @@ internal sealed class DeviceMonitorService : IAsyncDisposable
                     StatusChanged?.Invoke(e.Message);
                 }
 
-                await Task.Delay(1500, ct).ConfigureAwait(false);
+                try
+                {
+                    await _wakeSignal.WaitAsync(1500, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
             }
         }
         catch (OperationCanceledException)

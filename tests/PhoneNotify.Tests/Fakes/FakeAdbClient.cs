@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using PhoneNotify.Domain;
+using PhoneNotify.Domain.Parsers;
 using PhoneNotify.Infrastructure.Adb;
 using PhoneNotify.Infrastructure.Scrcpy;
 
@@ -12,6 +13,8 @@ internal sealed class FakeScenarioState
     private int _notificationPollCount;
 
     public List<string> ConnectedSerials { get; set; } = ["review-synthetic"];
+    public string? RawDevicesOutputOverride { get; set; }
+    public string MarketName { get; set; } = "Xiaomi 17 Pro Max";
     public bool HasUnauthorized { get; set; }
     public int SdkVersion { get; set; } = 36;
     public bool PanelOn { get; set; } = true;
@@ -63,22 +66,45 @@ internal sealed class FakeAdbClient : IAdbClient
         State = state ?? new FakeScenarioState();
     }
 
-    public Task<AdbDevicesResult> ListUsbDevicesAsync(CancellationToken ct = default)
+    public Task<AdbDevicesSnapshot> ScanDevicesAsync(bool recoverOffline = false, CancellationToken ct = default)
     {
         State.Record("devices -l");
-        return Task.FromResult(new AdbDevicesResult(State.ConnectedSerials.ToArray(), State.HasUnauthorized));
-    }
-
-    public async Task<string> GetSingleUsbDeviceAsync(CancellationToken ct = default)
-    {
-        var result = await ListUsbDevicesAsync(ct);
-        if (result.UsbSerials.Count != 1)
+        if (State.RawDevicesOutputOverride != null)
         {
-            throw new IOException("请只连接一台已授权的 USB 手机。");
+            return Task.FromResult(AdbDeviceListParser.Parse(State.RawDevicesOutputOverride));
         }
 
-        return result.UsbSerials[0];
+        var entries = State.ConnectedSerials
+            .Select(s => new AdbDeviceEntry(s, AdbDeviceState.Authorized, AdbDeviceListParser.ClassifyTransport(s), ""))
+            .ToList();
+        if (State.HasUnauthorized && entries.Count == 0)
+        {
+            entries.Add(new AdbDeviceEntry("unauth-usb", AdbDeviceState.Unauthorized, AdbTransportKind.Usb, ""));
+        }
+
+        return Task.FromResult(new AdbDevicesSnapshot(entries));
     }
+
+    public async Task<string> ResolveTargetDeviceAsync(string? preferredSerial = null, CancellationToken ct = default)
+    {
+        var snap = await ScanDevicesAsync(recoverOffline: true, ct);
+        var target = snap.PickBestTarget(preferredSerial);
+        if (target != null)
+        {
+            return target.Serial;
+        }
+
+        throw new IOException(snap.DescribeWhyNoReadyDevice(preferredSerial));
+    }
+
+    public async Task<AdbDevicesResult> ListUsbDevicesAsync(CancellationToken ct = default)
+    {
+        var snap = await ScanDevicesAsync(recoverOffline: false, ct);
+        return new AdbDevicesResult(snap.AuthorizedUsbSerials, snap.HasUnauthorized || State.HasUnauthorized);
+    }
+
+    public Task<string> GetSingleUsbDeviceAsync(CancellationToken ct = default) =>
+        ResolveTargetDeviceAsync(preferredSerial: null, ct);
 
     public Task<string> RunAsync(IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan? timeout = null)
     {
@@ -118,6 +144,11 @@ internal sealed class FakeAdbClient : IAdbClient
         if (command.Contains("getprop ro.build.version.sdk"))
         {
             return Task.FromResult(State.SdkVersion + "\n");
+        }
+
+        if (command.Contains("ro.product.marketname") || command.Contains("ro.product.model"))
+        {
+            return Task.FromResult(State.MarketName + "\n");
         }
 
         if (command.Contains("dumpsys SurfaceFlinger"))
