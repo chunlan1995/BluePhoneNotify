@@ -23,9 +23,15 @@ internal sealed class DeviceMonitorService : IAsyncDisposable
     private Task? _loopTask;
     private long _screenQueryGeneration;
     private volatile bool _autoScreenOffEnabled = true;
+    private volatile bool _pollingPaused;
     private volatile string? _preferredSerial;
 
     public string? SingleConnectedSerial => _startupPolicy.CurrentSerial;
+    public bool PollingPaused
+    {
+        get => _pollingPaused;
+        set => _pollingPaused = value;
+    }
     public string? PreferredSerial
     {
         get => _preferredSerial;
@@ -267,17 +273,20 @@ internal sealed class DeviceMonitorService : IAsyncDisposable
 
             while (!ct.IsCancellationRequested)
             {
-                try
+                if (!_pollingPaused)
                 {
-                    await RunSingleIterationAsync(ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (Exception e)
-                {
-                    StatusChanged?.Invoke(e.Message);
+                    try
+                    {
+                        await RunSingleIterationAsync(ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch (Exception e)
+                    {
+                        StatusChanged?.Invoke(e.Message);
+                    }
                 }
 
                 try

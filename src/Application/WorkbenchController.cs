@@ -43,6 +43,7 @@ internal sealed class WorkbenchController : IAsyncDisposable
     private int _autoConnectFailCount;
     private long _lastAutoConnectAttemptMs;
     private bool _userManuallyDisconnected;
+    private volatile bool _adbMaintenanceActive;
     private bool _pastePacerActive;
     private int _pasteMinIntervalMs = 65;
 
@@ -74,6 +75,12 @@ internal sealed class WorkbenchController : IAsyncDisposable
     public string? PreferredSerial => _preferredSerial;
     public IReadOnlyList<AdbDeviceEntry> DiscoveredDevices => _discoveredDevices;
     public DeviceToolsService DeviceTools => _deviceTools;
+
+    public bool IsAdbMaintenanceActive
+    {
+        get => _adbMaintenanceActive;
+        set => _adbMaintenanceActive = value;
+    }
 
     public Func<string, bool, Task>? SharedPhysicalScreenControl { get; set; }
     public Func<string, Task>? SharedPhysicalScreenRefresh { get; set; }
@@ -793,7 +800,7 @@ internal sealed class WorkbenchController : IAsyncDisposable
         bool autoConnectIfIdle = true,
         CancellationToken ct = default)
     {
-        if (_previewMode || _closing)
+        if (_previewMode || _closing || _adbMaintenanceActive)
         {
             return new AdbDevicesSnapshot(_discoveredDevices);
         }

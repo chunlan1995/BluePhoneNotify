@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.NetworkInformation;
 using System.Text;
 using PhoneNotify.Domain.Parsers;
 using PhoneNotify.Infrastructure.Native;
@@ -94,7 +95,20 @@ internal sealed class AdbClient : IAdbClient
 
     private async Task<string> QueryDevicesOutputWithDaemonRetryAsync(CancellationToken ct)
     {
-        var raw = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        // Pre-start the resident ADB daemon WITHOUT redirected stdout/stderr pipes whenever the port is not yet listening!
+        // Otherwise, if 'adb devices -l' auto-spawns 'adb fork-server' while stdout/stderr are redirected, the long-lived
+        // child daemon inherits the open pipe write handles on Windows and causes ReadToEndAsync() to block!
+        if (!IsLocalPortListening(_serverPort))
+        {
+            var startAttempt = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
+            if (!startAttempt.Success && _serverPort == DefaultAdbPort)
+            {
+                _serverPort = FallbackIsolatedPort;
+                _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
+            }
+        }
+
+        var raw = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
         string combined = string.IsNullOrWhiteSpace(raw.StandardError)
             ? raw.StandardOutput
             : raw.StandardOutput + "\n" + raw.StandardError;
@@ -108,7 +122,7 @@ internal sealed class AdbClient : IAdbClient
                 _serverPort = FallbackIsolatedPort;
             }
 
-            await ExecuteCoreAsync(["start-server"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+            _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
             var hopped = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
             if (hopped.ExitCode == 0)
             {
@@ -117,7 +131,7 @@ internal sealed class AdbClient : IAdbClient
             }
         }
 
-        // 2. If bundled adb just killed a mismatched external adb server, USB transport takes ~350ms to re-enumerate
+        // 2. If bundled adb just restarted an external adb server, USB transport takes ~350ms to re-enumerate
         var parsed = AdbDeviceListParser.Parse(raw.StandardOutput);
         if (combined.Contains("daemon started successfully", StringComparison.OrdinalIgnoreCase) &&
             parsed.Entries.Count == 0)
@@ -133,14 +147,14 @@ internal sealed class AdbClient : IAdbClient
 
         if (raw.ExitCode != 0)
         {
-            await ExecuteCoreAsync(["start-server"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+            _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
             return await RunAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
         }
 
         // 3. CRITICAL WIN11 SELF-HEAL: If adb returned 0 devices, yet Windows SetupAPI sees >= 1 live Android WinUSB ADB
-        //    interface plugged in right now, a pre-existing resident adb daemon was almost certainly started with broken
-        //    ADB_LIBUSB=1 (platform-tools 36/37 default) or hung USB transport -> restart daemon once with ADB_LIBUSB=0!
-        if (parsed.Entries.Count == 0 && WindowsUsbProbe.CountPresentAdbInterfaces() > 0)
+        //    interface plugged in right now, a pre-existing resident adb daemon was started with broken ADB_LIBUSB=1
+        //    (platform-tools 36/37 default) or hung USB transport -> restart daemon detached with ADB_LIBUSB=0!
+        if (parsed.Entries.Count == 0 && !_useLibUsb && WindowsUsbProbe.CountPresentAdbInterfaces() > 0)
         {
             long now = Environment.TickCount64;
             long prev = Interlocked.Read(ref _lastWinUsbDaemonHealTicks);
@@ -148,9 +162,9 @@ internal sealed class AdbClient : IAdbClient
             {
                 try
                 {
-                    await ExecuteCoreAsync(["kill-server"], ct, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                    await ExecuteCoreAsync(["kill-server"], ct, TimeSpan.FromSeconds(4)).ConfigureAwait(false);
                     await Task.Delay(250, ct).ConfigureAwait(false);
-                    await ExecuteCoreAsync(["start-server"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+                    _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
                     await Task.Delay(450, ct).ConfigureAwait(false);
                     var healed = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
                     if (healed.ExitCode == 0)
@@ -165,6 +179,62 @@ internal sealed class AdbClient : IAdbClient
         }
 
         return raw.StandardOutput;
+    }
+
+    /// <summary>
+    /// Starts the resident ADB server WITHOUT redirected stdout/stderr handles so the forked daemon never inherits
+    /// open pipe handles from the parent client process on Windows.
+    /// </summary>
+    public async Task<(bool Success, int ExitCode)> StartDaemonDetachedAsync(CancellationToken ct = default)
+    {
+        var info = new ProcessStartInfo(ExecutablePath)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = false,
+            RedirectStandardError = false
+        };
+        ApplyCleanAdbEnvironment(info);
+        info.ArgumentList.Add("start-server");
+
+        using var process = Process.Start(info) ?? throw new IOException("无法启动 ADB 守护进程。");
+        using var linked = CreateTimeoutCts(ct, TimeSpan.FromSeconds(7));
+        try
+        {
+            await process.WaitForExitAsync(linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await KillSafelyAsync(process, entireTree: false).ConfigureAwait(false);
+            if (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+
+            return (IsLocalPortListening(_serverPort), -1);
+        }
+
+        // Wait briefly if daemon just bound its TCP listener
+        for (int i = 0; i < 8 && !IsLocalPortListening(_serverPort); i++)
+        {
+            await Task.Delay(60, ct).ConfigureAwait(false);
+        }
+
+        return (process.ExitCode == 0 && IsLocalPortListening(_serverPort), process.ExitCode);
+    }
+
+    public static bool IsLocalPortListening(int port)
+    {
+        try
+        {
+            return IPGlobalProperties.GetIPGlobalProperties()
+                .GetActiveTcpListeners()
+                .Any(ep => ep.Port == port);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     internal static bool IsPortBindOrDaemonConnectFailure(string output) =>
@@ -273,11 +343,33 @@ internal sealed class AdbClient : IAdbClient
 
     private async Task<AdbRawResult> ExecuteCoreAsync(IReadOnlyList<string> args, CancellationToken ct, TimeSpan? timeout)
     {
+        // Route explicit "start-server" through pipe-free detached launcher so fork-server never inherits pipe handles!
+        if (args.Count == 1 && string.Equals(args[0], "start-server", StringComparison.OrdinalIgnoreCase))
+        {
+            var started = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
+            return new AdbRawResult(
+                started.Success ? 0 : (started.ExitCode != 0 ? started.ExitCode : 1),
+                started.Success ? "* daemon started successfully\n" : "",
+                started.Success ? "" : $"cannot bind or start daemon on tcp:{_serverPort}");
+        }
+
+        // Also pre-start daemon detached before ANY daemon-backed command (devices/shell/push/forward/reconnect)
+        // when port is not listening yet, so client commands NEVER auto-fork a daemon that inherits redirected pipes!
+        if (args.Count > 0 &&
+            !string.Equals(args[0], "kill-server", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(args[0], "version", StringComparison.OrdinalIgnoreCase) &&
+            !IsLocalPortListening(_serverPort))
+        {
+            _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
+        }
+
         var info = CreateStartInfo(args);
         using var process = Process.Start(info) ?? throw new IOException("无法启动 ADB 进程。");
 
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
-        var stderrTask = process.StandardError.ReadToEndAsync();
+        var stdoutBuilder = new StringBuilder();
+        var stderrBuilder = new StringBuilder();
+        var stdoutTask = PumpStreamAsync(process.StandardOutput, stdoutBuilder);
+        var stderrTask = PumpStreamAsync(process.StandardError, stderrBuilder);
 
         using var linked = CreateTimeoutCts(ct, timeout ?? DefaultTimeout);
         try
@@ -286,18 +378,57 @@ internal sealed class AdbClient : IAdbClient
         }
         catch (OperationCanceledException)
         {
-            await KillSafelyAsync(process).ConfigureAwait(false);
+            // Kill ONLY the timed-out client process, NEVER entireProcessTree (which would kill a forked adb daemon!)
+            await KillSafelyAsync(process, entireTree: false).ConfigureAwait(false);
             if (!ct.IsCancellationRequested)
             {
-                throw new IOException("ADB 超时，正在重试。");
+                throw new IOException("ADB 响应超时，正在重试。");
             }
 
             throw;
         }
 
-        string stdout = await stdoutTask.ConfigureAwait(false);
-        string stderr = await stderrTask.ConfigureAwait(false);
+        // Bound post-exit pipe drain to 250ms so an inherited child daemon handle can NEVER hang the caller!
+        _ = await Task.WhenAny(Task.WhenAll(stdoutTask, stderrTask), Task.Delay(250)).ConfigureAwait(false);
+
+        string stdout;
+        string stderr;
+        lock (stdoutBuilder) { stdout = stdoutBuilder.ToString(); }
+        lock (stderrBuilder) { stderr = stderrBuilder.ToString(); }
         return new AdbRawResult(process.ExitCode, stdout, stderr);
+    }
+
+    private static async Task PumpStreamAsync(StreamReader reader, StringBuilder target)
+    {
+        char[] buf = new char[2048];
+        try
+        {
+            while (true)
+            {
+                int read = await reader.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                lock (target)
+                {
+                    target.Append(buf, 0, read);
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private void ApplyCleanAdbEnvironment(ProcessStartInfo info)
+    {
+        info.Environment["ADB_LIBUSB"] = _useLibUsb ? "1" : "0";
+        info.Environment["ANDROID_ADB_SERVER_PORT"] = _serverPort.ToString();
+        info.Environment.Remove("ADB_SERVER_SOCKET");
+        info.Environment.Remove("ANDROID_ADB_SERVER_ADDRESS");
+        info.Environment.Remove("ANDROID_SERIAL");
     }
 
     private ProcessStartInfo CreateStartInfo(IReadOnlyList<string> args)
@@ -312,12 +443,7 @@ internal sealed class AdbClient : IAdbClient
             StandardErrorEncoding = Encoding.UTF8
         };
 
-        // Enforce deterministic ADB USB backend (WinUSB ADB_LIBUSB=0 by default) & clean port, stripping poisoned global vars
-        info.Environment["ADB_LIBUSB"] = _useLibUsb ? "1" : "0";
-        info.Environment["ANDROID_ADB_SERVER_PORT"] = _serverPort.ToString();
-        info.Environment.Remove("ADB_SERVER_SOCKET");
-        info.Environment.Remove("ANDROID_ADB_SERVER_ADDRESS");
-        info.Environment.Remove("ANDROID_SERIAL");
+        ApplyCleanAdbEnvironment(info);
 
         foreach (string arg in args)
         {
@@ -334,13 +460,13 @@ internal sealed class AdbClient : IAdbClient
         return linked;
     }
 
-    private static async Task KillSafelyAsync(Process process)
+    private static async Task KillSafelyAsync(Process process, bool entireTree = false)
     {
         try
         {
             if (!process.HasExited)
             {
-                process.Kill(entireProcessTree: true);
+                process.Kill(entireProcessTree: entireTree);
             }
 
             await process.WaitForExitAsync().ConfigureAwait(false);

@@ -230,10 +230,10 @@ internal sealed class AdbDoctorService
         {
             _extractor.ForceRepairAll();
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Keep existing binaries if an external handle still holds read lock
-            _extractor.EnsureAdb();
+            // Keep existing verified binaries if Windows still holds an image lock
+            try { _extractor.EnsureAdb(); } catch { }
         }
 
         // 4. Start clean ADB daemon with deterministic backend (WinUSB ADB_LIBUSB=0 by default)

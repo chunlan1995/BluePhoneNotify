@@ -9,6 +9,7 @@ internal sealed class AdbDoctorDialog : Form
 {
     private readonly AdbDoctorService _doctor;
     private readonly WorkbenchController _workbench;
+    private readonly Action<bool>? _setBackgroundPollingPaused;
     private readonly Action _triggerRescanAndConnect;
 
     private readonly Label _headerSummary = new()
@@ -60,11 +61,13 @@ internal sealed class AdbDoctorDialog : Form
     public AdbDoctorDialog(
         AdbDoctorService doctor,
         WorkbenchController workbench,
-        Action triggerRescanAndConnect)
+        Action triggerRescanAndConnect,
+        Action<bool>? setBackgroundPollingPaused = null)
     {
         _doctor = doctor;
         _workbench = workbench;
         _triggerRescanAndConnect = triggerRescanAndConnect;
+        _setBackgroundPollingPaused = setBackgroundPollingPaused;
 
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96f, 96f);
@@ -202,10 +205,12 @@ internal sealed class AdbDoctorDialog : Form
     {
         _recheckBtn.Click += (_, _) => UiAsyncHelper.RunSafe(this, () => RunInspectionUiAsync());
 
+        // Full one-click reset restores standard port 5037 + recommended native WinUSB backend (ADB_LIBUSB=0),
+        // automatically hopping to 15037 only if port 5037 actually fails to bind!
         _resetAllBtn.Click += (_, _) => UiAsyncHelper.RunSafe(this, () =>
             ExecuteRepairOperationAsync(
-                targetPort: null,
-                targetLibUsb: false, // Force recommended native WinUSB backend (ADB_LIBUSB=0) on full reset!
+                targetPort: AdbClient.DefaultAdbPort,
+                targetLibUsb: false,
                 killExternal: _killExternalCheck.Checked));
 
         _togglePortBtn.Click += (_, _) =>
@@ -246,13 +251,13 @@ internal sealed class AdbDoctorDialog : Form
             UiAsyncHelper.RunSafe(this, async () =>
             {
                 SetBusy(true, "正在重置本机 USB 调试授权密钥…");
+                SetPollingSuspended(true);
                 try
                 {
                     string msg = await _doctor.ResetUsbAuthorizationKeysAsync(() => _workbench.StopStreamAsync(userInitiated: false));
                     _actionStatus.ForeColor = ThemePalette.Success;
                     _actionStatus.Text = msg;
                     await RunInspectionUiAsync(preserveActionStatus: true);
-                    _triggerRescanAndConnect();
                 }
                 catch (Exception ex)
                 {
@@ -261,7 +266,9 @@ internal sealed class AdbDoctorDialog : Form
                 }
                 finally
                 {
+                    SetPollingSuspended(false);
                     SetBusy(false);
+                    _triggerRescanAndConnect();
                 }
             });
         };
@@ -306,6 +313,8 @@ internal sealed class AdbDoctorDialog : Form
         }
 
         SetBusy(true, "正在重置并修复 ADB 守护进程…");
+        SetPollingSuspended(true);
+        bool ok = false;
         try
         {
             var result = await _doctor.ResetAndRepairAdbAsync(
@@ -321,15 +330,12 @@ internal sealed class AdbDoctorDialog : Form
 
             // Persist effective port & USB backend into EmulatorSettings
             _workbench.ApplyAdbConfiguration(result.EffectivePort, result.EffectiveUseLibUsb);
+            ok = result.Success;
 
             _actionStatus.ForeColor = result.Success ? ThemePalette.Success : ThemePalette.Danger;
             _actionStatus.Text = result.Message;
 
             await RunInspectionUiAsync(preserveActionStatus: true);
-            if (result.Success)
-            {
-                _triggerRescanAndConnect();
-            }
         }
         catch (Exception ex)
         {
@@ -338,7 +344,12 @@ internal sealed class AdbDoctorDialog : Form
         }
         finally
         {
+            SetPollingSuspended(false);
             SetBusy(false);
+            if (ok)
+            {
+                _triggerRescanAndConnect();
+            }
         }
     }
 
@@ -430,6 +441,7 @@ internal sealed class AdbDoctorDialog : Form
                 var titleLbl = new Label
                 {
                     Text = $"{icon}  {item.Title}  —  {item.Summary}",
+                    UseMnemonic = false,
                     Font = Typography.SmallBold,
                     ForeColor = item.Severity == AdbCheckSeverity.Healthy ? ThemePalette.Text : accent,
                     BackColor = ThemePalette.Surface,
@@ -445,6 +457,7 @@ internal sealed class AdbDoctorDialog : Form
                     var detailLbl = new Label
                     {
                         Text = item.Detail,
+                        UseMnemonic = false,
                         Font = Typography.Caption,
                         ForeColor = ThemePalette.Muted,
                         BackColor = ThemePalette.Surface,
@@ -473,6 +486,12 @@ internal sealed class AdbDoctorDialog : Form
         {
             RenderReportItems(_lastReport);
         }
+    }
+
+    private void SetPollingSuspended(bool suspended)
+    {
+        _workbench.IsAdbMaintenanceActive = suspended;
+        _setBackgroundPollingPaused?.Invoke(suspended);
     }
 
     private void SetBusy(bool busy, string? statusText = null)

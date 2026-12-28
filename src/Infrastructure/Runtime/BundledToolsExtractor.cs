@@ -45,7 +45,7 @@ internal sealed class BundledToolsExtractor
 
                 File.Move(temp, destination, overwrite: true);
             }
-            catch (IOException) when (File.Exists(destination))
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && File.Exists(destination))
             {
                 // adb.exe may already be running as a resident daemon; keep existing binary if present.
             }
@@ -67,16 +67,52 @@ internal sealed class BundledToolsExtractor
             string destination = Path.Combine(_paths.PlatformToolsDirectory, name);
             using var resourceStream = _assembly.GetManifestResourceStream("PhoneNotify." + name)
                 ?? throw new IOException($"缺少内置组件资源：{name}");
-            string temp = destination + ".tmp";
-            using (var output = File.Create(temp))
+
+            // Skip overwriting if existing file already matches SHA-256 100% (avoids Win32 file-lock Access Denied!)
+            try
             {
-                resourceStream.CopyTo(output);
+                if (File.Exists(destination) && MatchesResource(destination, resourceStream))
+                {
+                    continue;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (File.Exists(destination))
+                {
+                    continue;
+                }
             }
 
-            File.Move(temp, destination, overwrite: true);
+            resourceStream.Position = 0;
+            string temp = destination + ".tmp";
+            try
+            {
+                using (var output = File.Create(temp))
+                {
+                    resourceStream.CopyTo(output);
+                }
+
+                for (int attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        File.Move(temp, destination, overwrite: true);
+                        break;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 6)
+                    {
+                        Thread.Sleep(200);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && File.Exists(destination))
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+            }
         }
 
-        _ = EnsureScrcpyCore(overwriteExisting: true);
+        _ = EnsureScrcpyCore(overwriteExisting: false);
     }
 
     private string EnsureScrcpyCore(bool overwriteExisting)
@@ -130,7 +166,7 @@ internal sealed class BundledToolsExtractor
                 {
                     entry.ExtractToFile(fullPath, overwrite: overwriteExisting);
                 }
-                catch (IOException) when (File.Exists(fullPath))
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && File.Exists(fullPath))
                 {
                 }
             }

@@ -429,7 +429,8 @@ internal sealed class MainForm : Form
             {
                 _monitor.NotifyUsbHotPlugEvent();
                 _workbench.NotifyUsbHotPlugEvent();
-            });
+            },
+            paused => _monitor.PollingPaused = paused);
         dialog.ShowDialog(this);
     }
 
