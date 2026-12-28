@@ -42,8 +42,8 @@ internal sealed class EmulatorSettings
     public bool SyncClipboardFromPhone { get; set; } = true;
     public bool TouchScrollFallback { get; set; }
 
-    // Default to native Windows WinUSB backend (ADB_LIBUSB=0) because platform-tools 36/37 libusb=1
-    // fails to enumerate composite MI_01 WINUSB interfaces on Windows 11 24H2/25H2+!
+    // Default to native Windows WinUSB backend (ADB_LIBUSB=0) and non-destructive sharing of any existing host ADB server!
+    public bool PreferSharedAdb { get; set; } = true;
     public bool AdbUseLibUsb { get; set; }
     public int AdbServerPort { get; set; } = 5037;
 
@@ -111,6 +111,7 @@ internal sealed class EmulatorSettings
         RightClickBackInBrowse = RightClickBackInBrowse,
         SyncClipboardFromPhone = SyncClipboardFromPhone,
         TouchScrollFallback = TouchScrollFallback,
+        PreferSharedAdb = PreferSharedAdb,
         AdbUseLibUsb = AdbUseLibUsb,
         AdbServerPort = AdbServerPort
     };

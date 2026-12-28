@@ -15,16 +15,17 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 - **独立呼出子窗口（不遮挡/不中断模拟器画面）**：
   - **`✉ 消息同步 ↗`**：独立深色子窗口实时增量同步并备份手机短信与通知至本地 `Data/` 目录（永不上传），保留圆角气泡、点击展开收起、按住拖拽滚动、全文搜索分类与尾部损坏自动隔离恢复。
   - **`⚙ 设备与文件 ↗`**：独立子窗口实时监控电量、充电状态、电池与 CPU/GPU 传感器温度、温控状态、内存与存储，支持截图、MP4 录屏校验及 `/sdcard` 目录可视化上传下载。
-- **ADB 配置阻塞诊断与一键重置 & 在线覆盖更新**：
-  - **`ADB 诊断`**：顶栏一键检测组件哈希与执行权限、Windows 底层 `WinUSB ADB Interface` 硬件在位状态、`ADB_LIBUSB=0` 原生 WinUSB 驱动后端（修复 Win11 下 `platform-tools 36/37` 默认 `libusb=1` 无法枚举复合 USB 设备的黑屏/空列表缺陷）、`5037` 端口冲突进程以及 `.android\adbkey` 授权密钥；支持**一键深度重置修复**、**免冲突独立端口 (`15037`) 自动跳转**及**授权密钥重置重弹**。
+- **多项目共享 ADB 管道复用分流 & 在线覆盖更新**：
+  - **既有 ADB 优先探测与无损分流**：自动探测电脑上其他项目（如 Unity / Android Studio / 命令行脚本）已拉起的 ADB 守护进程端口与版本，直接通过 `127.0.0.1:<port>` 原生 TCP 智能套接字 (`host:devices-l`) + 匹配同版本客户端 + 独立随机 `scid` 抽象管道并发分流，**一个 ADB 服务同时承载多个项目，绝不互杀或抢占 Windows 独占 WinUSB 句柄**；仅当本机无任何 ADB 运行时才按标准共享端口 `5037` 启动 `WinUSB (ADB_LIBUSB=0)` 守护进程。
+  - **`ADB诊断`**：一键检测多项目复用状态、Windows 底层 `WinUSB ADB Interface` 硬件在位状态、端口进程与 `.android\adbkey` 授权密钥；提供**「🔗 探测并无损复用已有 ADB」**与强制重启修复双模式。
   - **GitHub Release 在线更新**：启动自动静默检查新版本，顶栏亮起 `⬆ 更新 vX.Y.Z` 提示，点击即可查看更新日志、校验 `SHA-256` 并**一键原地覆盖升级重启**（完整保留 `Data/` 数据与键位）。
 - **Android 15+ 物理屏幕省电控制**：单条 `scrcpy-server` 控制通道同时承载键鼠触控与物理面板息屏降温，程序退出（`×`）自动在受控超时内恢复手机亮屏并保留恢复日志兜底。
 
 ## 安装与下载
 
 前往本仓库 **Releases** 页面下载最新发布包：
-- **图形安装向导（推荐）**：`BluePhoneNotify-Setup-v2.0.5-win-x64.exe`（内置 .NET 10 运行时、投屏组件与 19 键 `Default 默认` 战术方案，支持多设备智能扫描选机、ADB 诊断自愈、在线一键覆盖更新、自动嗅探本机已有目录升级并完整保留 `Data/` 数据）。
-- **绿色便携版**：`BluePhoneNotify-Portable-v2.0.5-win-x64.zip`（解压后双击 `PhoneNotify.exe` 即可运行）。
+- **图形安装向导（推荐）**：`BluePhoneNotify-Setup-v2.0.6-win-x64.exe`（内置 .NET 10 运行时、投屏组件与 19 键 `Default 默认` 战术方案，支持多项目 ADB 无损共享复用、多设备智能扫描选机、在线一键覆盖更新、自动嗅探本机已有目录升级并完整保留 `Data/` 数据）。
+- **绿色便携版**：`BluePhoneNotify-Portable-v2.0.6-win-x64.zip`（解压后双击 `PhoneNotify.exe` 即可运行）。
 
 ## 仓库结构
 
@@ -56,12 +57,12 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 # 2. 构建 Release 图形安装包 (Setup.exe) 与绿色便携版 (Portable.zip)
-powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version 2.0.5
+powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version 2.0.6
 ```
 
 打包产物输出至 `artifacts\release\`：
-- `BluePhoneNotify-Setup-v2.0.5-win-x64.exe`
-- `BluePhoneNotify-Portable-v2.0.5-win-x64.zip`
+- `BluePhoneNotify-Setup-v2.0.6-win-x64.exe`
+- `BluePhoneNotify-Portable-v2.0.6-win-x64.zip`
 - `SHA256SUMS.txt`
 
 ## 调试与测试命令

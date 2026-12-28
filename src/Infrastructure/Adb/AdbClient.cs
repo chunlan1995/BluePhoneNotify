@@ -15,10 +15,16 @@ internal sealed class AdbClient : IAdbClient
     private readonly Func<string> _resolveExecutable;
     private long _lastOfflineReconnectTicks;
     private long _lastWinUsbDaemonHealTicks;
+    private long _lastEndpointProbeTicks;
     private volatile int _serverPort = DefaultAdbPort;
     private volatile bool _useLibUsb;
+    private volatile bool _preferSharedAdb = true;
+    private volatile string? _matchedClientExePath;
+    private volatile ActiveAdbEndpoint? _currentEndpoint;
 
-    public string ExecutablePath => _resolveExecutable();
+    public string BundledExecutablePath => _resolveExecutable();
+    public string ExecutablePath => _matchedClientExePath ?? _resolveExecutable();
+    public ActiveAdbEndpoint? CurrentEndpoint => _currentEndpoint;
 
     public int ServerPort
     {
@@ -30,6 +36,12 @@ internal sealed class AdbClient : IAdbClient
     {
         get => _useLibUsb;
         set => _useLibUsb = value;
+    }
+
+    public bool PreferSharedAdb
+    {
+        get => _preferSharedAdb;
+        set => _preferSharedAdb = value;
     }
 
     public AdbClient(string executablePath)
@@ -93,91 +105,96 @@ internal sealed class AdbClient : IAdbClient
     public Task<string> GetSingleUsbDeviceAsync(CancellationToken ct = default) =>
         ResolveTargetDeviceAsync(preferredSerial: null, ct);
 
+    public async Task<ActiveAdbEndpoint> RefreshEndpointAsync(CancellationToken ct = default)
+    {
+        var ep = await AdbEndpointResolver.DiscoverOrSelectEndpointAsync(
+            BundledExecutablePath,
+            _serverPort,
+            _preferSharedAdb,
+            ct).ConfigureAwait(false);
+
+        _currentEndpoint = ep;
+        _serverPort = ep.Port;
+        _matchedClientExePath = ep.ClientExecutablePath;
+        Interlocked.Exchange(ref _lastEndpointProbeTicks, Environment.TickCount64);
+        return ep;
+    }
+
     private async Task<string> QueryDevicesOutputWithDaemonRetryAsync(CancellationToken ct)
     {
-        // Pre-start the resident ADB daemon WITHOUT redirected stdout/stderr pipes whenever the port is not yet listening!
-        // Otherwise, if 'adb devices -l' auto-spawns 'adb fork-server' while stdout/stderr are redirected, the long-lived
-        // child daemon inherits the open pipe write handles on Windows and causes ReadToEndAsync() to block!
-        if (!IsLocalPortListening(_serverPort))
+        // 1. Discover & attach to any already-running ADB server on the host PC (e.g. Unity / Android Studio / other project)
+        //    so we multiplex over ONE shared ADB server instead of spawning a competing daemon or killing theirs!
+        ActiveAdbEndpoint? ep = _currentEndpoint;
+        long nowTicks = Environment.TickCount64;
+        if (ep == null || !IsLocalPortListening(_serverPort) || nowTicks - Interlocked.Read(ref _lastEndpointProbeTicks) >= 3000)
         {
-            var startAttempt = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
-            if (!startAttempt.Success && _serverPort == DefaultAdbPort)
+            ep = await RefreshEndpointAsync(ct).ConfigureAwait(false);
+        }
+
+        if (ep.IsDaemonListening)
+        {
+            // Fast, zero-process, version-agnostic multiplex query directly over 127.0.0.1:<Port> TCP smart-socket!
+            var (ok, socketPayload) = await AdbEndpointResolver.TryQuerySmartSocketAsync(ep.Port, "host:devices-l", 1800, ct).ConfigureAwait(false);
+            if (ok)
             {
-                _serverPort = FallbackIsolatedPort;
-                _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
+                var socketParsed = AdbDeviceListParser.Parse(socketPayload);
+                // NEVER auto-kill an external project's shared ADB daemon!
+                // Only self-heal if it is OUR OWN bundled daemon and Windows SetupAPI sees a WinUSB phone while entries == 0.
+                if (!ep.IsExternalSharedDaemon &&
+                    socketParsed.Entries.Count == 0 &&
+                    !_useLibUsb &&
+                    WindowsUsbProbe.CountPresentAdbInterfaces() > 0)
+                {
+                    long prev = Interlocked.Read(ref _lastWinUsbDaemonHealTicks);
+                    if (nowTicks - prev >= 12000 && Interlocked.CompareExchange(ref _lastWinUsbDaemonHealTicks, nowTicks, prev) == prev)
+                    {
+                        try
+                        {
+                            await ExecuteCoreAsync(["kill-server"], ct, TimeSpan.FromSeconds(4)).ConfigureAwait(false);
+                            await Task.Delay(250, ct).ConfigureAwait(false);
+                            _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
+                            await Task.Delay(450, ct).ConfigureAwait(false);
+                            var (_, healedPayload) = await AdbEndpointResolver.TryQuerySmartSocketAsync(_serverPort, "host:devices-l", 1800, ct).ConfigureAwait(false);
+                            return healedPayload;
+                        }
+                        catch (Exception) when (!ct.IsCancellationRequested)
+                        {
+                        }
+                    }
+                }
+
+                return socketPayload;
             }
+        }
+
+        // 2. No live ADB daemon found anywhere on the PC -> start our bundled daemon pipe-free on standard port 5037
+        //    so other projects opened later can also share this single ADB server!
+        var startAttempt = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
+        if (!startAttempt.Success && _serverPort == DefaultAdbPort && !IsLocalPortListening(DefaultAdbPort))
+        {
+            _serverPort = FallbackIsolatedPort;
+            _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
+        }
+
+        _ = await RefreshEndpointAsync(ct).ConfigureAwait(false);
+
+        var (sockOk2, sockPayload2) = await AdbEndpointResolver.TryQuerySmartSocketAsync(_serverPort, "host:devices-l", 1800, ct).ConfigureAwait(false);
+        if (sockOk2)
+        {
+            if (AdbDeviceListParser.Parse(sockPayload2).Entries.Count == 0)
+            {
+                await Task.Delay(400, ct).ConfigureAwait(false);
+                var (sockOk3, sockPayload3) = await AdbEndpointResolver.TryQuerySmartSocketAsync(_serverPort, "host:devices-l", 1800, ct).ConfigureAwait(false);
+                if (sockOk3)
+                {
+                    return sockPayload3;
+                }
+            }
+
+            return sockPayload2;
         }
 
         var raw = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
-        string combined = string.IsNullOrWhiteSpace(raw.StandardError)
-            ? raw.StandardOutput
-            : raw.StandardOutput + "\n" + raw.StandardError;
-
-        // 1. If current ADB port (e.g. 5037) is blocked by firewall, WinNAT excluded range, or third-party conflict,
-        //    automatically hop to isolated conflict-free port 15037!
-        if (raw.ExitCode != 0 && IsPortBindOrDaemonConnectFailure(combined))
-        {
-            if (_serverPort == DefaultAdbPort)
-            {
-                _serverPort = FallbackIsolatedPort;
-            }
-
-            _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
-            var hopped = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
-            if (hopped.ExitCode == 0)
-            {
-                raw = hopped;
-                combined = hopped.StandardOutput;
-            }
-        }
-
-        // 2. If bundled adb just restarted an external adb server, USB transport takes ~350ms to re-enumerate
-        var parsed = AdbDeviceListParser.Parse(raw.StandardOutput);
-        if (combined.Contains("daemon started successfully", StringComparison.OrdinalIgnoreCase) &&
-            parsed.Entries.Count == 0)
-        {
-            await Task.Delay(450, ct).ConfigureAwait(false);
-            var second = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
-            if (second.ExitCode == 0)
-            {
-                raw = second;
-                parsed = AdbDeviceListParser.Parse(raw.StandardOutput);
-            }
-        }
-
-        if (raw.ExitCode != 0)
-        {
-            _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
-            return await RunAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
-        }
-
-        // 3. CRITICAL WIN11 SELF-HEAL: If adb returned 0 devices, yet Windows SetupAPI sees >= 1 live Android WinUSB ADB
-        //    interface plugged in right now, a pre-existing resident adb daemon was started with broken ADB_LIBUSB=1
-        //    (platform-tools 36/37 default) or hung USB transport -> restart daemon detached with ADB_LIBUSB=0!
-        if (parsed.Entries.Count == 0 && !_useLibUsb && WindowsUsbProbe.CountPresentAdbInterfaces() > 0)
-        {
-            long now = Environment.TickCount64;
-            long prev = Interlocked.Read(ref _lastWinUsbDaemonHealTicks);
-            if (now - prev >= 10000 && Interlocked.CompareExchange(ref _lastWinUsbDaemonHealTicks, now, prev) == prev)
-            {
-                try
-                {
-                    await ExecuteCoreAsync(["kill-server"], ct, TimeSpan.FromSeconds(4)).ConfigureAwait(false);
-                    await Task.Delay(250, ct).ConfigureAwait(false);
-                    _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
-                    await Task.Delay(450, ct).ConfigureAwait(false);
-                    var healed = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
-                    if (healed.ExitCode == 0)
-                    {
-                        return healed.StandardOutput;
-                    }
-                }
-                catch (Exception) when (!ct.IsCancellationRequested)
-                {
-                }
-            }
-        }
-
         return raw.StandardOutput;
     }
 
@@ -187,7 +204,8 @@ internal sealed class AdbClient : IAdbClient
     /// </summary>
     public async Task<(bool Success, int ExitCode)> StartDaemonDetachedAsync(CancellationToken ct = default)
     {
-        var info = new ProcessStartInfo(ExecutablePath)
+        // When launching our own daemon because none is running, use our bundled adb.exe!
+        var info = new ProcessStartInfo(BundledExecutablePath)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -353,14 +371,19 @@ internal sealed class AdbClient : IAdbClient
                 started.Success ? "" : $"cannot bind or start daemon on tcp:{_serverPort}");
         }
 
-        // Also pre-start daemon detached before ANY daemon-backed command (devices/shell/push/forward/reconnect)
-        // when port is not listening yet, so client commands NEVER auto-fork a daemon that inherits redirected pipes!
+        // Also pre-start or attach to existing shared daemon before ANY daemon-backed command (devices/shell/push/forward)
+        // when current port is not listening yet, so client commands NEVER auto-fork a competing daemon with inherited pipes!
         if (args.Count > 0 &&
             !string.Equals(args[0], "kill-server", StringComparison.OrdinalIgnoreCase) &&
             !string.Equals(args[0], "version", StringComparison.OrdinalIgnoreCase) &&
             !IsLocalPortListening(_serverPort))
         {
-            _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
+            var discovered = await RefreshEndpointAsync(ct).ConfigureAwait(false);
+            if (!discovered.IsDaemonListening)
+            {
+                _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
+                _ = await RefreshEndpointAsync(ct).ConfigureAwait(false);
+            }
         }
 
         var info = CreateStartInfo(args);

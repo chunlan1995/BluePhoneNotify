@@ -34,8 +34,8 @@ internal sealed class AdbDoctorDialog : Form
     };
     private readonly ModernCheckBox _killExternalCheck = new()
     {
-        Text = "重置时一并结束电脑上其他冲突的第三方 ADB 进程（如旧手机助手 / 模拟器残留 adb.exe）",
-        Checked = true
+        Text = "仅在「强制重启 ADB」时同时结束外部其他项目的 ADB 进程（日常多项目共存请勿勾选）",
+        Checked = false
     };
     private readonly Label _actionStatus = new()
     {
@@ -44,10 +44,11 @@ internal sealed class AdbDoctorDialog : Form
         Font = Typography.Small,
         ForeColor = ThemePalette.TextSecondary,
         TextAlign = ContentAlignment.MiddleLeft,
-        Text = "点击「一键深度重置并修复 ADB」可自动解除端口占用、修复 Win11 WinUSB 驱动后端并重连手机。"
+        Text = "默认优先探测并复用电脑上已有的 ADB 守护进程（一个 ADB 同时服务多个项目，互不抢占 USB 句柄）。"
     };
 
-    private readonly ModernButton _resetAllBtn = ModernButton.Create("⚡ 一键深度重置并修复 ADB", primary: true);
+    private readonly ModernButton _attachSharedBtn = ModernButton.Create("🔗 探测并无损复用已有 ADB (推荐)", primary: true);
+    private readonly ModernButton _resetAllBtn = ModernButton.Create("⚡ 强制重启修复 ADB");
     private readonly ModernButton _togglePortBtn = ModernButton.Create("切换免冲突端口 (15037)", compact: true);
     private readonly ModernButton _toggleBackendBtn = ModernButton.Create("切换 USB 后端", compact: true);
     private readonly ModernButton _resetKeyBtn = ModernButton.Create("重置授权密钥 (重弹允许调试)", compact: true);
@@ -188,7 +189,9 @@ internal sealed class AdbDoctorDialog : Form
         var closeBtn = ModernButton.Create("关闭");
         closeBtn.Margin = new Padding(0, 0, S(8), 0);
         closeBtn.Click += (_, _) => Close();
-        _resetAllBtn.Margin = Padding.Empty;
+        _resetAllBtn.Margin = new Padding(0, 0, S(8), 0);
+        _attachSharedBtn.Margin = Padding.Empty;
+        footer.Controls.Add(_attachSharedBtn);
         footer.Controls.Add(_resetAllBtn);
         footer.Controls.Add(closeBtn);
         root.Controls.Add(footer, 0, 4);
@@ -205,24 +208,26 @@ internal sealed class AdbDoctorDialog : Form
     {
         _recheckBtn.Click += (_, _) => UiAsyncHelper.RunSafe(this, () => RunInspectionUiAsync());
 
-        // Full one-click reset restores standard port 5037 + recommended native WinUSB backend (ADB_LIBUSB=0),
-        // automatically hopping to 15037 only if port 5037 actually fails to bind!
+        _attachSharedBtn.Click += (_, _) => UiAsyncHelper.RunSafe(this, ExecuteAttachSharedAdbAsync);
+
+        // Full restart restores standard port 5037 + recommended native WinUSB backend (ADB_LIBUSB=0)
         _resetAllBtn.Click += (_, _) => UiAsyncHelper.RunSafe(this, () =>
             ExecuteRepairOperationAsync(
                 targetPort: AdbClient.DefaultAdbPort,
                 targetLibUsb: false,
-                killExternal: _killExternalCheck.Checked));
+                killExternal: _killExternalCheck.Checked,
+                preferShared: true));
 
         _togglePortBtn.Click += (_, _) =>
         {
-            int nextPort = _workbench.Settings.AdbServerPort == AdbClient.DefaultAdbPort
-                ? AdbClient.FallbackIsolatedPort
-                : AdbClient.DefaultAdbPort;
+            bool useIsolated = _workbench.Settings.AdbServerPort == AdbClient.DefaultAdbPort;
+            int nextPort = useIsolated ? AdbClient.FallbackIsolatedPort : AdbClient.DefaultAdbPort;
             UiAsyncHelper.RunSafe(this, () =>
                 ExecuteRepairOperationAsync(
                     targetPort: nextPort,
                     targetLibUsb: null,
-                    killExternal: false));
+                    killExternal: false,
+                    preferShared: !useIsolated));
         };
 
         _toggleBackendBtn.Click += (_, _) =>
@@ -232,7 +237,8 @@ internal sealed class AdbDoctorDialog : Form
                 ExecuteRepairOperationAsync(
                     targetPort: null,
                     targetLibUsb: nextLibUsb,
-                    killExternal: false));
+                    killExternal: false,
+                    preferShared: _workbench.Settings.PreferSharedAdb));
         };
 
         _resetKeyBtn.Click += (_, _) =>
@@ -305,14 +311,57 @@ internal sealed class AdbDoctorDialog : Form
         };
     }
 
-    private async Task ExecuteRepairOperationAsync(int? targetPort, bool? targetLibUsb, bool killExternal)
+    private async Task ExecuteAttachSharedAdbAsync()
     {
         if (_busy)
         {
             return;
         }
 
-        SetBusy(true, "正在重置并修复 ADB 守护进程…");
+        SetBusy(true, "正在探测并无损接入电脑上已运行的共享 ADB 服务…");
+        SetPollingSuspended(true);
+        bool ok = false;
+        try
+        {
+            var res = await _doctor.AttachAndReuseExistingAdbAsync(
+                stopActiveStream: () => _workbench.StopStreamAsync(userInitiated: false),
+                onStep: step => UiAsyncHelper.MarshalToUi(this, () =>
+                {
+                    _actionStatus.ForeColor = ThemePalette.AccentHover;
+                    _actionStatus.Text = step;
+                }));
+
+            _workbench.ApplyAdbConfiguration(res.EffectivePort, useLibUsb: false, preferSharedAdb: true);
+            ok = res.Success;
+            _actionStatus.ForeColor = res.Success ? ThemePalette.Success : ThemePalette.Warning;
+            _actionStatus.Text = res.Message;
+
+            await RunInspectionUiAsync(preserveActionStatus: true);
+        }
+        catch (Exception ex)
+        {
+            _actionStatus.ForeColor = ThemePalette.Danger;
+            _actionStatus.Text = "接入共享 ADB 失败：" + ex.Message;
+        }
+        finally
+        {
+            SetPollingSuspended(false);
+            SetBusy(false);
+            if (ok)
+            {
+                _triggerRescanAndConnect();
+            }
+        }
+    }
+
+    private async Task ExecuteRepairOperationAsync(int? targetPort, bool? targetLibUsb, bool killExternal, bool preferShared)
+    {
+        if (_busy)
+        {
+            return;
+        }
+
+        SetBusy(true, "正在重启并修复 ADB 守护进程…");
         SetPollingSuspended(true);
         bool ok = false;
         try
@@ -328,8 +377,8 @@ internal sealed class AdbDoctorDialog : Form
                     _actionStatus.Text = step;
                 }));
 
-            // Persist effective port & USB backend into EmulatorSettings
-            _workbench.ApplyAdbConfiguration(result.EffectivePort, result.EffectiveUseLibUsb);
+            // Persist effective port, USB backend, and shared mode into EmulatorSettings
+            _workbench.ApplyAdbConfiguration(result.EffectivePort, result.EffectiveUseLibUsb, preferSharedAdb: preferShared);
             ok = result.Success;
 
             _actionStatus.ForeColor = result.Success ? ThemePalette.Success : ThemePalette.Danger;
@@ -385,10 +434,13 @@ internal sealed class AdbDoctorDialog : Form
             _headerSummary.Text = $"✓ ADB 通道健康 · 已识别 {report.DetectedDevices.Count} 台设备";
         }
 
+        string modeLabel = report.IsSharingExternalDaemon
+            ? "多项目共享分流 (已无损复用其他项目的 ADB)"
+            : (report.UseLibUsb ? "LibUSB (ADB_LIBUSB=1)" : "WinUSB 原生驱动 (ADB_LIBUSB=0 · 支持多项目共享)");
         _portAndBackendBadge.Text =
             $"当前端口: 127.0.0.1:{report.ActivePort}" +
-            (report.ActivePort != AdbClient.DefaultAdbPort ? " (免冲突独立端口)" : " (标准端口)") +
-            $"   |   USB 驱动后端: {(report.UseLibUsb ? "LibUSB (ADB_LIBUSB=1)" : "WinUSB 原生驱动 (ADB_LIBUSB=0 · 推荐)")}";
+            (report.ActivePort != AdbClient.DefaultAdbPort ? " (独立端口)" : " (标准共享端口)") +
+            $"   |   运行模式: {modeLabel}";
 
         RenderReportItems(report);
     }
@@ -497,6 +549,7 @@ internal sealed class AdbDoctorDialog : Form
     private void SetBusy(bool busy, string? statusText = null)
     {
         _busy = busy;
+        _attachSharedBtn.Enabled = !busy;
         _resetAllBtn.Enabled = !busy;
         _togglePortBtn.Enabled = !busy;
         _toggleBackendBtn.Enabled = !busy;

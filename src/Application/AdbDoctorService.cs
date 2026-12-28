@@ -26,6 +26,8 @@ internal sealed record AdbDiagnosticReport(
     DateTimeOffset CheckedAt,
     int ActivePort,
     bool UseLibUsb,
+    bool IsSharingExternalDaemon,
+    string? SharedDaemonExePath,
     IReadOnlyList<AdbDiagnosticItem> Items,
     IReadOnlyList<AdbDeviceEntry> DetectedDevices,
     bool HasExternalConflictingAdb)
@@ -37,7 +39,10 @@ internal sealed record AdbDiagnosticReport(
     {
         var sb = new StringBuilder();
         sb.AppendLine($"BluePhoneNotify ADB 配置诊断报告 ({CheckedAt:yyyy-MM-dd HH:mm:ss})");
-        sb.AppendLine($"当前服务端口: 127.0.0.1:{ActivePort} | USB 驱动后端: {(UseLibUsb ? "LibUSB (ADB_LIBUSB=1)" : "WinUSB 原生 (ADB_LIBUSB=0 · 推荐)")}");
+        string modeDesc = IsSharingExternalDaemon
+            ? $"多项目共享分流模式 (复用既有 ADB · {SharedDaemonExePath ?? "外部守护进程"})"
+            : (UseLibUsb ? "内置守护进程 · LibUSB (ADB_LIBUSB=1)" : "内置守护进程 · WinUSB 原生 (ADB_LIBUSB=0)");
+        sb.AppendLine($"当前服务端口: 127.0.0.1:{ActivePort} | 运行模式: {modeDesc}");
         sb.AppendLine(new string('-', 60));
         foreach (var item in Items)
         {
@@ -85,7 +90,8 @@ internal sealed class AdbDoctorService
     public async Task<AdbDiagnosticReport> RunDiagnosticsAsync(CancellationToken ct = default)
     {
         var items = new List<AdbDiagnosticItem>(6);
-        int port = _adb.ServerPort;
+        var endpoint = await _adb.RefreshEndpointAsync(ct).ConfigureAwait(false);
+        int port = endpoint.Port;
         bool useLibUsb = _adb.UseLibUsb;
 
         // 1. Bundled ADB & Scrcpy Binary Health + Execution Probe
@@ -94,14 +100,14 @@ internal sealed class AdbDoctorService
         // 2. Global Environment Variable Interference Check
         items.Add(CheckEnvironmentVariables());
 
-        // 3. ADB Port & Conflicting Process Inspection
-        var (portItem, hasExternalConflict) = InspectPortAndProcesses(port);
+        // 3. ADB Port & Shared Multiplexing Inspection
+        var (portItem, hasExternalConflict) = InspectPortAndProcesses(endpoint);
         items.Add(portItem);
 
         // 4. RSA Keypair (.android\adbkey) Check
         items.Add(CheckAdbRsaKeys());
 
-        // 5. Windows Kernel SetupAPI WinUSB ADB Hardware Probe + Live ADB Enumeration
+        // 5. Windows Kernel SetupAPI WinUSB ADB Hardware Probe + Live ADB Multiplex Enumeration
         IReadOnlyList<string> presentUsbInterfaces;
         try
         {
@@ -116,14 +122,37 @@ internal sealed class AdbDoctorService
         string? daemonError = null;
         try
         {
-            var raw = await _adb.RunRawAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
-            if (raw.ExitCode != 0)
+            if (endpoint.IsDaemonListening)
             {
-                daemonError = !string.IsNullOrWhiteSpace(raw.StandardError) ? raw.StandardError.Trim() : raw.StandardOutput.Trim();
+                var (sockOk, sockPayload) = await AdbEndpointResolver.TryQuerySmartSocketAsync(port, "host:devices-l", 1800, ct).ConfigureAwait(false);
+                if (sockOk)
+                {
+                    snapshot = AdbDeviceListParser.Parse(sockPayload);
+                }
+                else
+                {
+                    var raw = await _adb.RunRawAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+                    if (raw.ExitCode != 0)
+                    {
+                        daemonError = !string.IsNullOrWhiteSpace(raw.StandardError) ? raw.StandardError.Trim() : raw.StandardOutput.Trim();
+                    }
+                    else
+                    {
+                        snapshot = AdbDeviceListParser.Parse(raw.StandardOutput);
+                    }
+                }
             }
             else
             {
-                snapshot = AdbDeviceListParser.Parse(raw.StandardOutput);
+                var raw = await _adb.RunRawAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+                if (raw.ExitCode != 0)
+                {
+                    daemonError = !string.IsNullOrWhiteSpace(raw.StandardError) ? raw.StandardError.Trim() : raw.StandardOutput.Trim();
+                }
+                else
+                {
+                    snapshot = AdbDeviceListParser.Parse(raw.StandardOutput);
+                }
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -148,40 +177,44 @@ internal sealed class AdbDoctorService
                 "若已插线仍未识别：请排查纯充电线、更换主板 USB 口，并在手机「开发者选项」开启「USB 调试」与「仅充电模式下允许 ADB 调试」。"));
         }
 
-        // 6. Daemon vs Hardware Consistency & USB Backend Mode Check
+        // 6. Daemon vs Hardware Consistency & Shared Multiplex Status
         if (daemonError != null)
         {
-            bool portBlocked = AdbClient.IsPortBindOrDaemonConnectFailure(daemonError);
             items.Add(new AdbDiagnosticItem(
                 "ADB 守护进程连通性",
                 AdbCheckSeverity.Error,
-                portBlocked ? $"端口 {port} 被拦截或占用，守护进程无法绑定" : "ADB 守护进程响应异常",
-                $"{daemonError}（点击「一键重置并修复 ADB」或「切换免冲突端口 15037」即可自动恢复）"));
+                $"端口 {port} 守护进程响应异常",
+                $"{daemonError}（点击「探测并无损复用已有 ADB」或「重启修复 ADB」即可恢复）"));
         }
         else if (presentUsbInterfaces.Count > 0 && snapshot.Entries.Count == 0)
         {
+            string hint = endpoint.IsExternalSharedDaemon
+                ? $"当前正在共享其他项目启动的 ADB ({endpoint.DaemonExecutablePath ?? ("PID " + endpoint.DaemonPid)})，但该守护进程因 Win11 ADB_LIBUSB=1 兼容问题未枚举到手机；如需修复，可点击「重启并切换 WinUSB 后端」（会短暂重连一次共享 ADB）。"
+                : "这是 Windows 11 下旧驻留守护进程启用 ADB_LIBUSB=1 或之前切到独立端口被抢占句柄的现象！先点「🔗 探测并无损复用已有 ADB」，若仍为 0 台再点「重启并修复 ADB」。";
             items.Add(new AdbDiagnosticItem(
-                "ADB 设备枚举与 USB 后端",
+                "ADB 设备枚举与多服务复用",
                 AdbCheckSeverity.Error,
-                "硬件驱动已就绪，但当前驻留的 ADB 守护进程被阻塞（枚举为 0 台）",
-                "这是 Windows 11 下旧驻留守护进程启用 ADB_LIBUSB=1 或句柄卡死的典型现象！点击下方「一键重置并修复 ADB」切换到原生 WinUSB 后端即可立即识别手机。"));
+                "硬件驱动已就绪，但当前 ADB 守护进程被阻塞（枚举为 0 台）",
+                hint));
         }
         else if (snapshot.Entries.Count == 0)
         {
             items.Add(new AdbDiagnosticItem(
-                "ADB 设备枚举与 USB 后端",
+                "ADB 设备枚举与多服务复用",
                 AdbCheckSeverity.Warning,
-                $"ADB 服务运行正常 (端口 {port} · {(useLibUsb ? "LibUSB" : "WinUSB 原生")})，暂未发现已连接手机",
-                "插入开启了 USB 调试的手机后将自动连接。"));
+                endpoint.IsExternalSharedDaemon
+                    ? $"已无损接入其他项目的共享 ADB (端口 {port})，暂未发现已连接手机"
+                    : $"内置 ADB 服务运行正常 (端口 {port})，暂未发现已连接手机",
+                "插入开启了 USB 调试的手机后，将与其他项目共享同一 ADB 管道自动连接。"));
         }
         else
         {
             string summary = string.Join("、", snapshot.Entries.Select(e => e.FormatSelectorText(includeShortSerial: snapshot.Entries.Count > 1)));
             bool anyUnauthOrOffline = snapshot.HasUnauthorized || snapshot.HasOffline;
             items.Add(new AdbDiagnosticItem(
-                "ADB 设备枚举与 USB 后端",
+                "ADB 设备枚举与多服务复用",
                 anyUnauthOrOffline && !snapshot.Entries.Any(e => e.IsReady) ? AdbCheckSeverity.Warning : AdbCheckSeverity.Healthy,
-                $"已枚举到 {snapshot.Entries.Count} 台设备 ({(useLibUsb ? "LibUSB" : "WinUSB 原生")})",
+                $"已枚举到 {snapshot.Entries.Count} 台设备 ({(endpoint.IsExternalSharedDaemon ? "多项目共享复用" : "内置 WinUSB 守护进程")})",
                 summary));
         }
 
@@ -189,9 +222,60 @@ internal sealed class AdbDoctorService
             DateTimeOffset.Now,
             port,
             useLibUsb,
+            endpoint.IsExternalSharedDaemon,
+            endpoint.DaemonExecutablePath,
             items,
             snapshot.Entries,
             hasExternalConflict);
+    }
+
+    /// <summary>
+    /// Non-destructive shared ADB attach: discovers any existing running ADB server on the PC (e.g. port 5037 from Unity / IDE),
+    /// matches client binary &amp; port, and multiplexes onto it WITHOUT calling kill-server or terminating external processes!
+    /// </summary>
+    public async Task<(bool Success, int EffectivePort, bool IsSharedExternal, string Message)> AttachAndReuseExistingAdbAsync(
+        Func<Task>? stopActiveStream,
+        Action<string>? onStep = null,
+        CancellationToken ct = default)
+    {
+        if (stopActiveStream != null)
+        {
+            onStep?.Invoke("正在切换会话至共享 ADB 复用通道…");
+            await stopActiveStream().ConfigureAwait(false);
+        }
+
+        _adb.PreferSharedAdb = true;
+        _adb.UseLibUsb = false;
+        _adb.ServerPort = AdbClient.DefaultAdbPort;
+
+        onStep?.Invoke("正在探测本机已运行的其他项目 ADB 服务…");
+        var ep = await _adb.RefreshEndpointAsync(ct).ConfigureAwait(false);
+
+        if (!ep.IsDaemonListening)
+        {
+            onStep?.Invoke("未发现其他项目运行的 ADB，正在按标准端口 5037 启动共享守护进程…");
+            if (_adb is AdbClient concrete)
+            {
+                _ = await concrete.StartDaemonDetachedAsync(ct).ConfigureAwait(false);
+            }
+            else
+            {
+                _ = await _adb.RunRawAsync(["start-server"], ct, TimeSpan.FromSeconds(6)).ConfigureAwait(false);
+            }
+
+            await Task.Delay(350, ct).ConfigureAwait(false);
+            ep = await _adb.RefreshEndpointAsync(ct).ConfigureAwait(false);
+        }
+
+        var snap = await _adb.ScanDevicesAsync(recoverOffline: true, ct).ConfigureAwait(false);
+        string sourceDesc = ep.IsExternalSharedDaemon
+            ? $"已无损接入其他项目的 ADB 服务 (127.0.0.1:{ep.Port} · PID {ep.DaemonPid}，未中断任何外部连接)"
+            : $"已就绪于标准共享端口 127.0.0.1:{ep.Port}（可供多项目共同复用）";
+        string devDesc = snap.Entries.Count > 0
+            ? $"识别到 {snap.Entries.Count} 台设备：{string.Join("、", snap.Entries.Select(e => e.FormatSelectorText()))}"
+            : "暂未枚举到手机（请确认手机已插线并开启 USB 调试）。";
+
+        return (ep.IsDaemonListening, ep.Port, ep.IsExternalSharedDaemon, $"✓ {sourceDesc} · {devDesc}");
     }
 
     public async Task<(bool Success, int EffectivePort, bool EffectiveUseLibUsb, string Message)> ResetAndRepairAdbAsync(
@@ -395,10 +479,10 @@ internal sealed class AdbDoctorService
             string.Join(", ", overrides));
     }
 
-    private (AdbDiagnosticItem Item, bool HasExternalConflict) InspectPortAndProcesses(int configuredPort)
+    private (AdbDiagnosticItem Item, bool HasExternalConflict) InspectPortAndProcesses(ActiveAdbEndpoint endpoint)
     {
-        bool portListening = IsLocalPortListening(configuredPort);
-        bool default5037Listening = configuredPort == 5037 ? portListening : IsLocalPortListening(5037);
+        int configuredPort = endpoint.Port;
+        bool portListening = endpoint.IsDaemonListening || IsLocalPortListening(configuredPort);
 
         string ownAdbFullPath = Path.GetFullPath(_paths.AdbExecutablePath);
         var ownProcs = new List<string>();
@@ -414,8 +498,7 @@ internal sealed class AdbDoctorService
                     continue;
                 }
 
-                string? path = null;
-                try { path = proc.MainModule?.FileName; } catch { }
+                string? path = AdbEndpointResolver.TryGetProcessExecutablePath(proc.Id);
 
                 if (!string.IsNullOrEmpty(path) &&
                     string.Equals(Path.GetFullPath(path), ownAdbFullPath, StringComparison.OrdinalIgnoreCase))
@@ -424,7 +507,9 @@ internal sealed class AdbDoctorService
                 }
                 else
                 {
-                    string loc = string.IsNullOrWhiteSpace(path) ? "外部进程" : Path.GetFileName(Path.GetDirectoryName(path)!) + "\\" + Path.GetFileName(path);
+                    string loc = string.IsNullOrWhiteSpace(path)
+                        ? "其他项目 ADB"
+                        : Path.GetFileName(Path.GetDirectoryName(path)!) + "\\" + Path.GetFileName(path);
                     externalProcs.Add($"{name}.exe (PID {proc.Id} · {loc})");
                 }
             }
@@ -437,30 +522,35 @@ internal sealed class AdbDoctorService
             }
         }
 
-        if (externalProcs.Count > 0)
+        if (endpoint.IsExternalSharedDaemon)
         {
-            bool isolated = configuredPort != 5037;
             return (new AdbDiagnosticItem(
-                "ADB 端口与进程冲突检测",
-                isolated ? AdbCheckSeverity.Healthy : AdbCheckSeverity.Warning,
-                isolated
-                    ? $"检测到外部 ADB 进程，但当前已启用免冲突独立端口 {configuredPort}"
-                    : $"检测到 {externalProcs.Count} 个外部第三方 ADB 进程（可能抢占 5037 端口或旧版协议冲突）",
-                string.Join("；", externalProcs.Concat(ownProcs))),
+                "ADB 多项目管道复用分流",
+                AdbCheckSeverity.Healthy,
+                $"已接入本机既有 ADB 服务 (127.0.0.1:{configuredPort} · PID {endpoint.DaemonPid} · 协议 v{endpoint.ProtocolVersion})",
+                $"一个 ADB 服务同时承载其他项目与本模拟器分流（复用客户端：{Path.GetFileName(endpoint.ClientExecutablePath)}）；互不抢占 WinUSB 句柄，不中断外部项目。"),
+                HasExternalConflict: false);
+        }
+
+        if (externalProcs.Count > 0 && configuredPort != AdbClient.DefaultAdbPort)
+        {
+            return (new AdbDiagnosticItem(
+                "ADB 端口与多服务复用检测",
+                AdbCheckSeverity.Warning,
+                $"检测到其他项目的 ADB 正在运行，但当前处于独立端口 {configuredPort}（Windows 下单台 USB 手机只能被一个 ADB 打开！）",
+                $"强烈建议点击下方「🔗 探测并无损复用已有 ADB」切回共享管道复用！（当前外部进程：{string.Join("；", externalProcs)}）"),
                 HasExternalConflict: true);
         }
 
         string portDesc = portListening
-            ? $"端口 127.0.0.1:{configuredPort} 监听正常"
-            : default5037Listening && configuredPort != 5037
-                ? $"当前独立端口 {configuredPort} 待启动（5037 另有监听）"
-                : $"端口 127.0.0.1:{configuredPort} 空闲可用";
+            ? $"共享端口 127.0.0.1:{configuredPort} 监听正常（支持多项目并发分流）"
+            : $"标准端口 127.0.0.1:{configuredPort} 待按需启动";
 
         return (new AdbDiagnosticItem(
-            "ADB 端口与进程冲突检测",
+            "ADB 端口与多服务复用检测",
             AdbCheckSeverity.Healthy,
             portDesc,
-            ownProcs.Count > 0 ? string.Join("；", ownProcs) : "无外部第三方手机助手或模拟器 ADB 抢占。"),
+            ownProcs.Count > 0 ? string.Join("；", ownProcs) : "当前无其他 ADB 守护进程，启动后其他项目亦可直接复用本端口。"),
             HasExternalConflict: false);
     }
 

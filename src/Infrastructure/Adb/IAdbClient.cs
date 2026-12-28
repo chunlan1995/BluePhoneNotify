@@ -12,7 +12,10 @@ internal interface IAdbClient
     string ExecutablePath { get; }
     int ServerPort { get; set; }
     bool UseLibUsb { get; set; }
+    bool PreferSharedAdb { get; set; }
+    ActiveAdbEndpoint? CurrentEndpoint { get; }
 
+    Task<ActiveAdbEndpoint> RefreshEndpointAsync(CancellationToken ct = default);
     Task<AdbDevicesSnapshot> ScanDevicesAsync(bool recoverOffline = false, CancellationToken ct = default);
     Task<string> ResolveTargetDeviceAsync(string? preferredSerial = null, CancellationToken ct = default);
     Task<AdbDevicesResult> ListUsbDevicesAsync(CancellationToken ct = default);

@@ -62,10 +62,19 @@ internal sealed class FakeAdbClient : IAdbClient
     public string ExecutablePath => "fake-adb.exe";
     public int ServerPort { get; set; } = 5037;
     public bool UseLibUsb { get; set; }
+    public bool PreferSharedAdb { get; set; } = true;
+    public ActiveAdbEndpoint? CurrentEndpoint { get; set; }
 
     public FakeAdbClient(FakeScenarioState? state = null)
     {
         State = state ?? new FakeScenarioState();
+    }
+
+    public Task<ActiveAdbEndpoint> RefreshEndpointAsync(CancellationToken ct = default)
+    {
+        var ep = CurrentEndpoint ?? new ActiveAdbEndpoint(ServerPort, ExecutablePath, 1234, ExecutablePath, true, false, 41);
+        CurrentEndpoint = ep;
+        return Task.FromResult(ep);
     }
 
     public Task<AdbDevicesSnapshot> ScanDevicesAsync(bool recoverOffline = false, CancellationToken ct = default)

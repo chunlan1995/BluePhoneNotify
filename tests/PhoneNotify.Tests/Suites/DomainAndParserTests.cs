@@ -1,12 +1,14 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using PhoneNotify.Application;
 using PhoneNotify.Domain;
 using PhoneNotify.Domain.Parsers;
+using PhoneNotify.Infrastructure.Adb;
 using PhoneNotify.Infrastructure.Runtime;
 using PhoneNotify.Infrastructure.Scrcpy;
 using PhoneNotify.Infrastructure.Storage;
@@ -501,6 +503,77 @@ internal static class DomainAndParserTests
             Assert.True(report.HasErrors, "Hardware WinUSB present + 0 adb devices must flag blockage error");
             Assert.True(report.Items.Any(i => i.Severity == AdbCheckSeverity.Error && i.Summary.Contains("被阻塞")),
                 "Doctor report must explain ADB daemon blockage clearly");
+
+            // Verify real loopback ADB TCP Smart-Socket Multiplexer (host:version & host:devices-l) + non-destructive shared daemon attach!
+            using var mockAdbDaemon = new TcpListener(IPAddress.Loopback, 0);
+            mockAdbDaemon.Start();
+            int sharedPort = ((IPEndPoint)mockAdbDaemon.LocalEndpoint).Port;
+            using var daemonCts = new CancellationTokenSource();
+            var daemonTask = Task.Run(async () =>
+            {
+                while (!daemonCts.IsCancellationRequested)
+                {
+                    TcpClient client;
+                    try { client = await mockAdbDaemon.AcceptTcpClientAsync(daemonCts.Token); }
+                    catch { break; }
+                    using (client)
+                    {
+                        var s = client.GetStream();
+                        byte[] lenHdr = new byte[4];
+                        await s.ReadExactlyAsync(lenHdr, daemonCts.Token);
+                        int reqLen = Convert.ToInt32(Encoding.ASCII.GetString(lenHdr), 16);
+                        byte[] reqBuf = new byte[reqLen];
+                        await s.ReadExactlyAsync(reqBuf, daemonCts.Token);
+                        string svc = Encoding.UTF8.GetString(reqBuf);
+
+                        string replyBody = svc == "host:version"
+                            ? "0029"
+                            : "shared-usb-1           device product:popsicle model:Xiaomi_17_Pro_Max transport_id:1\n";
+                        byte[] bodyBytes = Encoding.UTF8.GetBytes(replyBody);
+                        byte[] frame = Encoding.ASCII.GetBytes("OKAY" + bodyBytes.Length.ToString("x4"));
+                        await s.WriteAsync(frame, daemonCts.Token);
+                        await s.WriteAsync(bodyBytes, daemonCts.Token);
+                    }
+                }
+            });
+
+            try
+            {
+                int? protoVer = await AdbEndpointResolver.ProbeAdbDaemonVersionAsync(sharedPort);
+                Assert.Equal(41, protoVer, "Smart-socket host:version must decode 0x0029 -> protocol v41");
+
+                var (sockOk, devPayload) = await AdbEndpointResolver.TryQuerySmartSocketAsync(sharedPort, "host:devices-l");
+                Assert.True(sockOk, "Smart-socket host:devices-l must succeed without spawning adb.exe");
+                var parsedShared = AdbDeviceListParser.Parse(devPayload);
+                Assert.Equal("shared-usb-1", parsedShared.AuthorizedUsbSerials.Single());
+                Assert.Equal("Xiaomi 17 Pro Max", parsedShared.Entries[0].EffectiveName);
+
+                // Verify AttachAndReuseExistingAdbAsync never sends kill-server when sharing another project's ADB daemon
+                fakeState.ConnectedSerials = ["shared-usb-1"];
+                fakeAdb.CurrentEndpoint = new ActiveAdbEndpoint(
+                    Port: sharedPort,
+                    ClientExecutablePath: @"C:\ExternalSdk\platform-tools\adb.exe",
+                    DaemonPid: 9999,
+                    DaemonExecutablePath: @"C:\ExternalSdk\platform-tools\adb.exe",
+                    IsDaemonListening: true,
+                    IsExternalSharedDaemon: true,
+                    ProtocolVersion: 41);
+
+                var sharedReport = await doctor.RunDiagnosticsAsync();
+                Assert.True(sharedReport.IsSharingExternalDaemon, "Doctor must recognize external shared ADB daemon");
+                Assert.False(sharedReport.HasExternalConflictingAdb, "Shared external ADB daemon must be treated as cooperative, not conflict");
+
+                var attachRes = await doctor.AttachAndReuseExistingAdbAsync(stopActiveStream: null);
+                Assert.True(attachRes.Success && attachRes.IsSharedExternal);
+                Assert.False(fakeState.SnapshotCalls().Any(c => c.Contains("kill-server")),
+                    "Attaching to shared external ADB MUST NEVER invoke kill-server!");
+            }
+            finally
+            {
+                daemonCts.Cancel();
+                mockAdbDaemon.Stop();
+                try { await daemonTask; } catch { }
+            }
         });
     }
 
