@@ -1178,7 +1178,7 @@ internal sealed class WorkbenchView : UserControl
             }
         }
 
-        // 1. Key-capture recording: intercept BEFORE WinForms ProcessDialogKey swallows Tab, CapsLock, Arrows, Space, Enter, Alt!
+        // 1. Key-capture recording: intercept BEFORE WinForms ProcessDialogKey swallows Esc, Tab, CapsLock, Arrows, Space, Enter, Alt!
         if (_recordingKey)
         {
             if (_editorPanel.IsTextInputFocused)
@@ -1189,15 +1189,7 @@ internal sealed class WorkbenchView : UserControl
             }
 
             _recordingKey = false;
-            if (keyCode != Keys.Escape)
-            {
-                BindSelectedTouchKey(keyCode);
-            }
-            else
-            {
-                SyncEditorPanels();
-            }
-
+            BindSelectedTouchKey(keyCode);
             return true;
         }
 
@@ -1223,11 +1215,11 @@ internal sealed class WorkbenchView : UserControl
             }
         }
 
-        // 2. In Play Mode, swallow ALL dialog/command keys (Tab, CapsLock, Space, Enter, Alt, Arrows, etc.)
+        // 2. In Play Mode, swallow ALL dialog/command keys (Esc, Tab, CapsLock, Space, Enter, Alt, Arrows, etc.)
         // so WinForms never moves focus to toolbar buttons, clicks focused buttons on Space, or opens Alt system menu!
         if (_controller.Mode == WorkbenchMode.Play)
         {
-            if (keyCode == Keys.Escape)
+            if (keyCode == Keys.Escape && !_controller.ActiveProfile.UsesKey(Keys.Escape))
             {
                 _controller.TrySetMode(WorkbenchMode.Browse, NativeMethods.IsKeyDown);
                 _controller.InputEngine.SyncEdgeStates(NativeMethods.IsKeyDown, _controller.ActiveProfile.FreeCursorKey);
@@ -1973,6 +1965,13 @@ internal sealed class WorkbenchView : UserControl
                 return;
             }
 
+            if (_recordingKey)
+            {
+                _recordingKey = false;
+                SyncEditorPanels();
+                return;
+            }
+
             _recordingKey = true;
             _editorPanel.ShowRecordingPrompt();
         };
@@ -2595,7 +2594,8 @@ internal sealed class WorkbenchView : UserControl
             if (_resizingWheel && !imageRect.IsEmpty)
             {
                 float wheelX = imageRect.X + _controller.ActiveProfile.WheelX * imageRect.Width;
-                float radius = Math.Clamp(Math.Abs(e.X - wheelX) / imageRect.Height, 0.01f, 0.25f);
+                float shortSide = Math.Max(1f, Math.Min(imageRect.Width, imageRect.Height));
+                float radius = Math.Clamp(Math.Abs(e.X - wheelX) / shortSide, 0.01f, 0.25f);
                 _controller.ActiveProfile.Radius = radius;
                 _controller.MarkProfileDirty();
                 InvalidateOverlays();

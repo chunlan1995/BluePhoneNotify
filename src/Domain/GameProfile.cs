@@ -72,8 +72,7 @@ internal sealed class GameProfile
 
     private static readonly Keys[] SystemReservedKeys =
     [
-        Keys.F8, Keys.F1, Keys.F11, Keys.F12,
-        Keys.Escape
+        Keys.F8, Keys.F1, Keys.F11, Keys.F12
     ];
 
     public static readonly Keys[] SuggestedNewBindingKeys =
@@ -327,6 +326,50 @@ internal sealed class GameProfile
         }
     }
 
+    public bool UsesKey(Keys key)
+    {
+        var target = GameKeys.NormalizeKey(key);
+        if (target == Keys.None)
+        {
+            return false;
+        }
+
+        if (GameKeys.NormalizeKey(FreeCursorKey) == target)
+        {
+            return true;
+        }
+
+        if (WheelEnabled &&
+            (GameKeys.NormalizeKey(WheelUpKey) == target ||
+             GameKeys.NormalizeKey(WheelDownKey) == target ||
+             GameKeys.NormalizeKey(WheelLeftKey) == target ||
+             GameKeys.NormalizeKey(WheelRightKey) == target ||
+             GameKeys.NormalizeKey(WheelSprintKey) == target ||
+             GameKeys.NormalizeKey(WheelWalkKey) == target))
+        {
+            return true;
+        }
+
+        if (EffectiveCameraMode == CameraControlMode.HoldKey &&
+            GameKeys.NormalizeKey(CameraHoldKey) == target)
+        {
+            return true;
+        }
+
+        if (Bindings != null)
+        {
+            foreach (var b in Bindings)
+            {
+                if (b != null && GameKeys.NormalizeKey(b.Key) == target)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     public Keys PickAvailableKey()
     {
         var occupied = new HashSet<Keys>(SystemReservedKeys.Select(GameKeys.NormalizeKey))
@@ -363,6 +406,7 @@ internal sealed class GameProfile
         Keys.XButton2 => "侧键2",
         GameKeys.WheelUp => "滚轮↑",
         GameKeys.WheelDown => "滚轮↓",
+        Keys.Escape => "Esc",
         Keys.Space => "空格",
         Keys.Tab => "Tab",
         Keys.Capital => "CapsLock",

@@ -8,7 +8,7 @@
     <ApplicationIcon>..\..\src\Assets\app.ico</ApplicationIcon>
     <Product>BluePhoneNotify Setup</Product>
     <AssemblyTitle>BluePhoneNotify Setup</AssemblyTitle>
-    <Version Condition="'$(ReleaseVersion)' == ''">2.0.8</Version>
+    <Version Condition="'$(ReleaseVersion)' == ''">2.0.9</Version>
     <Version Condition="'$(ReleaseVersion)' != ''">$(ReleaseVersion)</Version>
   </PropertyGroup>
 

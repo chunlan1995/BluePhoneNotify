@@ -138,25 +138,56 @@ internal static class InputAndWorkbenchTests
             engine.BeginPlayMode(profile, pressed.Contains);
             engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 0);
 
-            // 1. Shift + W sprint pushes wheel further than normal W
+            // 1. WASD Wheel: Frame 0 anchors strictly at exact center (no same-frame Move collapse!), Frame +16ms moves to walk rim,
+            //    Shift sprint pushes further radially, and switching direction (W -> D -> W) re-anchors at exact center with zero skew!
+            var exactWheelCenter = new Point((int)(profile.WheelX * screen.Width), (int)(profile.WheelY * screen.Height));
             pressed.Add(Keys.W);
-            var walkStep = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 10);
+            var anchorStep = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 10);
+            var anchorDown = anchorStep.Commands.Single(c => c.PointerId == InputMapperEngine.WheelPointerId);
+            Assert.Equal(TouchAction.Down, anchorDown.Action);
+            Assert.Equal(exactWheelCenter, anchorDown.Point, "Initial WASD frame must touch DOWN strictly at exact joystick center");
+
+            var walkStep = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 28);
             int normalWheelY = walkStep.Commands.Last(c => c.PointerId == InputMapperEngine.WheelPointerId).Point.Y;
+            Assert.Equal(exactWheelCenter.X, walkStep.Commands.Last(c => c.PointerId == InputMapperEngine.WheelPointerId).Point.X,
+                "Pure W must have 0 horizontal skew");
 
             pressed.Add(Keys.LShiftKey);
-            var sprintStep = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 20);
+            var sprintStep = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 34);
             int sprintWheelY = sprintStep.Commands.Last(c => c.PointerId == InputMapperEngine.WheelPointerId).Point.Y;
             Assert.True(sprintWheelY < normalWheelY - 40, "Shift sprint must push joystick further upward than normal walk");
 
+            // Switch direction while sprinting (Shift+W -> Shift+D -> W): must lift, re-anchor at exactWheelCenter, and move dead-straight up!
+            pressed.Remove(Keys.W);
+            pressed.Add(Keys.D);
+            var dirSwitchLift = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 40);
+            Assert.True(dirSwitchLift.Commands.Any(c => c.PointerId == InputMapperEngine.WheelPointerId && c.Action == TouchAction.Up),
+                "Changing displaced direction must lift finger to reset floating-joystick drift");
+            var dirSwitchAnchor = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 58);
+            Assert.Equal(exactWheelCenter, dirSwitchAnchor.Commands.Single(c => c.PointerId == InputMapperEngine.WheelPointerId).Point);
+            var dirSwitchMoveD = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 76);
+            var rightPt = dirSwitchMoveD.Commands.Single(c => c.PointerId == InputMapperEngine.WheelPointerId).Point;
+            Assert.True(rightPt.X > exactWheelCenter.X + 80 && rightPt.Y == exactWheelCenter.Y, "Pure D after W must move dead-straight right");
+
+            pressed.Remove(Keys.LShiftKey);
+            pressed.Remove(Keys.D);
+            pressed.Add(Keys.W);
+            _ = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 80); // lift
+            _ = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 98); // re-anchor center
+            var backToW = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 116);
+            var straightUpPt = backToW.Commands.Single(c => c.PointerId == InputMapperEngine.WheelPointerId).Point;
+            Assert.Equal(new Point(exactWheelCenter.X, normalWheelY), straightUpPt,
+                "Returning to W after Shift+D must land at exact 0-degree straight-up coordinate without drift");
+
             // 2. Hold V FreeLook Eye diverts mouse delta to FreeLookPointerId while keeping WASD running
             pressed.Add(Keys.V);
-            var eyeDown = engine.Step(true, true, false, true, new Point(10, 0), screen, profile, pressed.Contains, nowMsOverride: 30);
+            var eyeDown = engine.Step(true, true, false, true, new Point(10, 0), screen, profile, pressed.Contains, nowMsOverride: 120);
             Assert.True(engine.IsFreeLookActive);
             Assert.True(eyeDown.Commands.Any(c => c.PointerId == InputMapperEngine.FreeLookPointerId && c.Action == TouchAction.Down));
             Assert.True(eyeDown.Commands.Any(c => c.PointerId == InputMapperEngine.FreeLookPointerId && c.Action == TouchAction.Move && c.Point.X == 1520),
                 "FreeLook sensitivity 2.0x must move 1500 -> 1520 on +10 delta");
             pressed.Remove(Keys.V);
-            var eyeUp = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 40);
+            var eyeUp = engine.Step(true, true, false, true, Point.Empty, screen, profile, pressed.Contains, nowMsOverride: 125);
             Assert.False(engine.IsFreeLookActive);
             Assert.True(eyeUp.Commands.Any(c => c.PointerId == InputMapperEngine.FreeLookPointerId && c.Action == TouchAction.Up));
 
@@ -434,19 +465,35 @@ internal static class InputAndWorkbenchTests
             Assert.Equal(Keys.Capital, controller.ActiveProfile.Bindings[1].Key);
             Assert.Equal("CapsLock", GameProfile.FormatKeyLabel(controller.ActiveProfile.Bindings[1].Key));
 
-            // Single-click CaptureToggleButton ('开始游玩 · F8') enters Play mode immediately and Space/Tab/CapsLock do NOT kick out of Play mode
+            // Record Escape (Keys.Escape) on third binding — must bind Esc as hotkey instead of cancelling!
+            view.PreviewSelectTarget(MappingTargetKind.Touch, 2);
+            view.EditorPanel.KeyCaptureButton.PerformClick();
+            Assert.True(view.ProcessHostCmdKey(IntPtr.Zero, Keys.Escape), "Esc must be captured and bound during key recording");
+            Assert.Equal(Keys.Escape, controller.ActiveProfile.Bindings[2].Key);
+            Assert.Equal("Esc", GameProfile.FormatKeyLabel(controller.ActiveProfile.Bindings[2].Key));
+            Assert.True(controller.ActiveProfile.UsesKey(Keys.Escape));
+
+            // Single-click CaptureToggleButton ('开始游玩 · F8') enters Play mode immediately and Space/Tab/CapsLock/bound-Esc do NOT kick out of Play mode
             view.CaptureToggleButton.PerformClick();
             Assert.Equal(WorkbenchMode.Play, controller.Mode, "Single click on F8 button must enter Play mode reliably");
             Assert.True(view.ProcessHostCmdKey(IntPtr.Zero, Keys.Space), "Space in Play mode must not click focused toolbar button");
             Assert.True(view.ProcessHostCmdKey(IntPtr.Zero, Keys.Tab), "Tab in Play mode must not shift toolbar focus");
             Assert.True(view.ProcessHostCmdKey(IntPtr.Zero, Keys.Capital), "CapsLock in Play mode must stay in Play mode");
-            Assert.Equal(WorkbenchMode.Play, controller.Mode, "Special keys in Play mode must never bounce back to Browse");
+            Assert.True(view.ProcessHostCmdKey(IntPtr.Zero, Keys.Escape), "Bound Esc hotkey in Play mode must stay in Play mode");
+            Assert.Equal(WorkbenchMode.Play, controller.Mode, "Bound Esc and special keys in Play mode must never bounce back to Browse");
 
-            // Verify InputMapperEngine triggers touch slots for Tab and CapsLock in Play mode
+            // Verify InputMapperEngine triggers touch slots for Tab, CapsLock, and bound Esc in Play mode without exiting Play mode
             var engine = new InputMapperEngine();
             var specialDown = new HashSet<Keys>();
             engine.BeginPlayMode(controller.ActiveProfile, specialDown.Contains);
             engine.Step(true, true, false, false, Point.Empty, new Size(1920, 1080), controller.ActiveProfile, specialDown.Contains, nowMsOverride: 10);
+            specialDown.Add(Keys.Escape);
+            var escStep = engine.Step(true, true, false, false, Point.Empty, new Size(1920, 1080), controller.ActiveProfile, specialDown.Contains, nowMsOverride: 15);
+            Assert.Null(escStep.RequestedMode, "Bound Esc must trigger touch binding instead of requesting Browse mode");
+            Assert.True(escStep.Commands.Any(c => c.PointerId >= TouchSlotAllocator.FirstSlotId && c.Action == TouchAction.Down),
+                "Bound Esc must emit TouchAction.Down on its touch slot");
+            specialDown.Remove(Keys.Escape);
+            engine.Step(true, true, false, false, Point.Empty, new Size(1920, 1080), controller.ActiveProfile, specialDown.Contains, nowMsOverride: 20);
             specialDown.Add(Keys.Tab);
             specialDown.Add(Keys.Capital);
             var specialStep = engine.Step(true, true, false, false, Point.Empty, new Size(1920, 1080), controller.ActiveProfile, specialDown.Contains, nowMsOverride: 20);

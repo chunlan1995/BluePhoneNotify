@@ -91,6 +91,15 @@ internal sealed class InputMapperEngine
 
     private const int WheelTapPulseMs = 48;
     private const int TurboDownDutyMs = 24;
+    private const int WheelFrameGapMs = 16;
+
+    private enum WheelPhase
+    {
+        Idle,
+        ReanchorGap,
+        AnchoringAtCenter,
+        Displaced
+    }
 
     private sealed class TurboState
     {
@@ -144,6 +153,18 @@ internal sealed class InputMapperEngine
     private Point _followAimPoint;
     private float _followAimAccumX;
     private float _followAimAccumY;
+
+    private WheelPhase _wheelPhase = WheelPhase.Idle;
+    private long _wheelPhaseReadyAtMs;
+    private int _wheelCommittedDx;
+    private int _wheelCommittedDy;
+    private Point _wheelLastDisplacedTarget;
+    private bool _prevWheelUp;
+    private bool _prevWheelDown;
+    private bool _prevWheelLeft;
+    private bool _prevWheelRight;
+    private int _horizSocdPriority = 1;
+    private int _vertSocdPriority = -1;
 
     public int ActivePointerCount => _activePointers.Count;
     public int HeldKeyCount => _heldStandardBindings.Count + _activeTurbos.Count + (_activeFreeLookIndex >= 0 ? 1 : 0);
@@ -242,7 +263,21 @@ internal sealed class InputMapperEngine
         _activeFollowAimBindingIndex = -1;
         _followAimAccumX = 0f;
         _followAimAccumY = 0f;
+        ResetWheelState();
         return commands;
+    }
+
+    private void ResetWheelState()
+    {
+        _wheelPhase = WheelPhase.Idle;
+        _wheelPhaseReadyAtMs = 0;
+        _wheelCommittedDx = 0;
+        _wheelCommittedDy = 0;
+        _wheelLastDisplacedTarget = Point.Empty;
+        _prevWheelUp = false;
+        _prevWheelDown = false;
+        _prevWheelLeft = false;
+        _prevWheelRight = false;
     }
 
     public InputStepOutput Step(
@@ -295,7 +330,7 @@ internal sealed class InputMapperEngine
         }
         _oldF12 = f12;
 
-        if (isKeyDown(Keys.Escape))
+        if (isKeyDown(Keys.Escape) && !profile.UsesKey(Keys.Escape))
         {
             if (isPlayMode)
             {
@@ -383,7 +418,7 @@ internal sealed class InputMapperEngine
         }
 
         // 1. Movement Joystick (always active even while FreeCursor is open so WASD running never drops!)
-        StepMovementWheel(profile, screen, IsEffectiveKeyDown, commands);
+        StepMovementWheel(profile, screen, nowMs, IsEffectiveKeyDown, commands);
 
         // 2. Touch Bindings (Tap, TurboTap, Swipe, FreeLook, FollowAimTap, WheelUp/WheelDown)
         // When FreeCursor is active, mouse-button bindings and mouse wheel weapon bindings are suppressed
@@ -419,48 +454,162 @@ internal sealed class InputMapperEngine
     private void StepMovementWheel(
         GameProfile profile,
         Size screen,
+        long nowMs,
         Func<Keys, bool> isEffectiveKeyDown,
         List<TouchCommand> commands)
     {
         if (!profile.WheelEnabled)
         {
+            ResetWheelState();
             Emit(commands, TrackTouch(WheelPointerId, Point.Empty, down: false));
             return;
         }
 
-        int dx = (isEffectiveKeyDown(profile.WheelRightKey) ? 1 : 0) - (isEffectiveKeyDown(profile.WheelLeftKey) ? 1 : 0);
-        int dy = (isEffectiveKeyDown(profile.WheelDownKey) ? 1 : 0) - (isEffectiveKeyDown(profile.WheelUpKey) ? 1 : 0);
+        bool up = isEffectiveKeyDown(profile.WheelUpKey);
+        bool down = isEffectiveKeyDown(profile.WheelDownKey);
+        bool left = isEffectiveKeyDown(profile.WheelLeftKey);
+        bool right = isEffectiveKeyDown(profile.WheelRightKey);
 
-        if (dx != 0 || dy != 0)
+        // Last-input priority SOCD so overlapping counter-strafes (A <-> D or W <-> S) respond cleanly without dead-stopping
+        if (left && !_prevWheelLeft) _horizSocdPriority = -1;
+        if (right && !_prevWheelRight) _horizSocdPriority = 1;
+        if (up && !_prevWheelUp) _vertSocdPriority = -1;
+        if (down && !_prevWheelDown) _vertSocdPriority = 1;
+        _prevWheelUp = up;
+        _prevWheelDown = down;
+        _prevWheelLeft = left;
+        _prevWheelRight = right;
+
+        int dx = (left && right) ? _horizSocdPriority : (right ? 1 : (left ? -1 : 0));
+        int dy = (up && down) ? _vertSocdPriority : (down ? 1 : (up ? -1 : 0));
+
+        if (dx == 0 && dy == 0)
         {
-            float norm = MathF.Sqrt(dx * dx + dy * dy);
-            var center = ScalePoint(profile.WheelX, profile.WheelY, screen);
-            if (!_activePointers.ContainsKey(WheelPointerId))
-            {
-                Emit(commands, TrackTouch(WheelPointerId, center, down: true));
-            }
-
-            float radiusMultiplier = 1.0f;
-            if (profile.WheelSprintKey != Keys.None && isEffectiveKeyDown(profile.WheelSprintKey))
-            {
-                radiusMultiplier = profile.WheelSprintMultiplier;
-            }
-            else if (profile.WheelWalkKey != Keys.None && isEffectiveKeyDown(profile.WheelWalkKey))
-            {
-                radiusMultiplier = profile.WheelWalkMultiplier;
-            }
-
-            float effectiveRadius = Math.Clamp(profile.Radius * radiusMultiplier, 0.01f, 0.45f);
-            center.Offset(
-                (int)MathF.Round(dx / norm * effectiveRadius * screen.Height),
-                (int)MathF.Round(dy / norm * effectiveRadius * screen.Height));
-            center = ClampToScreen(center, screen);
-            Emit(commands, TrackTouch(WheelPointerId, center, down: true));
-        }
-        else
-        {
+            _wheelPhase = WheelPhase.Idle;
+            _wheelCommittedDx = 0;
+            _wheelCommittedDy = 0;
+            _wheelLastDisplacedTarget = Point.Empty;
             Emit(commands, TrackTouch(WheelPointerId, Point.Empty, down: false));
+            return;
         }
+
+        var exactCenter = ScalePoint(profile.WheelX, profile.WheelY, screen);
+        float norm = MathF.Sqrt(dx * dx + dy * dy);
+        float ux = dx / norm;
+        float uy = dy / norm;
+
+        float radiusMultiplier = 1.0f;
+        if (profile.WheelSprintKey != Keys.None && isEffectiveKeyDown(profile.WheelSprintKey))
+        {
+            radiusMultiplier = profile.WheelSprintMultiplier;
+        }
+        else if (profile.WheelWalkKey != Keys.None && isEffectiveKeyDown(profile.WheelWalkKey))
+        {
+            radiusMultiplier = profile.WheelWalkMultiplier;
+        }
+
+        int shortEdge = Math.Min(screen.Width, screen.Height);
+        float desiredPixels = Math.Clamp(profile.Radius * radiusMultiplier, 0.01f, 0.45f) * shortEdge;
+        var targetPoint = ComputeRayClampedTarget(exactCenter, ux, uy, desiredPixels, screen);
+
+        if (_wheelPhase != WheelPhase.ReanchorGap && !_activePointers.ContainsKey(WheelPointerId))
+        {
+            _wheelPhase = WheelPhase.Idle;
+        }
+
+        switch (_wheelPhase)
+        {
+            case WheelPhase.Idle:
+                // Frame 0: Touch DOWN strictly at exactCenter (never send Move in the same 0ms frame, which causes
+                // Unity/Unreal TouchPhase.Began to adopt the rim point as joystick origin!).
+                Emit(commands, TrackTouch(WheelPointerId, exactCenter, down: true));
+                _wheelCommittedDx = dx;
+                _wheelCommittedDy = dy;
+                _wheelLastDisplacedTarget = exactCenter;
+                _wheelPhase = WheelPhase.AnchoringAtCenter;
+                _wheelPhaseReadyAtMs = nowMs + WheelFrameGapMs;
+                break;
+
+            case WheelPhase.ReanchorGap:
+                // Wait 1 VSYNC frame after lifting so floating/follow virtual joysticks in mobile games fully reset their origin!
+                if (nowMs >= _wheelPhaseReadyAtMs)
+                {
+                    Emit(commands, TrackTouch(WheelPointerId, exactCenter, down: true));
+                    _wheelCommittedDx = dx;
+                    _wheelCommittedDy = dy;
+                    _wheelLastDisplacedTarget = exactCenter;
+                    _wheelPhase = WheelPhase.AnchoringAtCenter;
+                    _wheelPhaseReadyAtMs = nowMs + WheelFrameGapMs;
+                }
+                break;
+
+            case WheelPhase.AnchoringAtCenter:
+                // Finger is still sitting at exactCenter (hasn't pulled floating joystick yet), so chorded keys (e.g. W then D 8ms later)
+                // seamlessly update the target direction without an extra lift!
+                _wheelCommittedDx = dx;
+                _wheelCommittedDy = dy;
+                if (nowMs >= _wheelPhaseReadyAtMs)
+                {
+                    Emit(commands, TrackTouch(WheelPointerId, targetPoint, down: true));
+                    _wheelLastDisplacedTarget = targetPoint;
+                    _wheelPhase = WheelPhase.Displaced;
+                }
+                break;
+
+            case WheelPhase.Displaced:
+                if (dx != _wheelCommittedDx || dy != _wheelCommittedDy)
+                {
+                    // Switching away from an already-displaced direction: lift for 1 frame and re-anchor at exactCenter
+                    // so mobile games with floating/dynamic joysticks NEVER retain a pulled center offset!
+                    Emit(commands, TrackTouch(WheelPointerId, Point.Empty, down: false));
+                    _wheelCommittedDx = dx;
+                    _wheelCommittedDy = dy;
+                    _wheelLastDisplacedTarget = Point.Empty;
+                    _wheelPhase = WheelPhase.ReanchorGap;
+                    _wheelPhaseReadyAtMs = nowMs + WheelFrameGapMs;
+                }
+                else if (targetPoint != _wheelLastDisplacedTarget)
+                {
+                    // Same direction ray (e.g. Shift sprint toggled radius): slide radially along the exact same angle!
+                    Emit(commands, TrackTouch(WheelPointerId, targetPoint, down: true));
+                    _wheelLastDisplacedTarget = targetPoint;
+                }
+                break;
+        }
+    }
+
+    internal static Point ComputeRayClampedTarget(Point center, float ux, float uy, float desiredDist, Size screen)
+    {
+        int minX = Math.Min(4, Math.Max(0, screen.Width - 1));
+        int maxX = Math.Max(minX, screen.Width - 5);
+        int minY = Math.Min(4, Math.Max(0, screen.Height - 1));
+        int maxY = Math.Max(minY, screen.Height - 5);
+
+        float maxDist = desiredDist;
+        if (ux > 0.001f)
+        {
+            maxDist = MathF.Min(maxDist, MathF.Max(0f, (maxX - center.X) / ux));
+        }
+        else if (ux < -0.001f)
+        {
+            maxDist = MathF.Min(maxDist, MathF.Max(0f, (minX - center.X) / ux));
+        }
+
+        if (uy > 0.001f)
+        {
+            maxDist = MathF.Min(maxDist, MathF.Max(0f, (maxY - center.Y) / uy));
+        }
+        else if (uy < -0.001f)
+        {
+            maxDist = MathF.Min(maxDist, MathF.Max(0f, (minY - center.Y) / uy));
+        }
+
+        float dist = MathF.Max(0f, MathF.Min(desiredDist, maxDist));
+        return ClampToScreen(
+            new Point(
+                (int)MathF.Round(center.X + ux * dist),
+                (int)MathF.Round(center.Y + uy * dist)),
+            screen);
     }
 
     private void StepBindings(

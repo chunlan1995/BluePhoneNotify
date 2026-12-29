@@ -466,7 +466,7 @@ internal sealed class KeymapEditorPanel : Panel
 
     public void ShowRecordingPrompt()
     {
-        _keyCapture.Text = "正在录制：请按键盘 / 鼠标键 / 滚轮… (Esc取消)";
+        _keyCapture.Text = "正在录制：请按任意键 (含 Esc/Tab) 或鼠标键… (再点取消)";
         _keyCapture.Focus();
     }
 

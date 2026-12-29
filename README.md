@@ -24,8 +24,8 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 ## 安装与下载
 
 前往本仓库 **Releases** 页面下载最新发布包：
-- **图形安装向导（推荐）**：`BluePhoneNotify-Setup-v2.0.8-win-x64.exe`（内置 .NET 10 运行时、投屏组件与 19 键 `Default 默认` 战术方案，支持自定义通用 ADB 服务纯协议直连、多项目 ADB 无损共享复用、多设备智能扫描选机、在线一键覆盖更新、自动嗅探本机已有目录升级并完整保留 `Data/` 数据）。
-- **绿色便携版**：`BluePhoneNotify-Portable-v2.0.8-win-x64.zip`（解压后双击 `PhoneNotify.exe` 即可运行）。
+- **图形安装向导（推荐）**：`BluePhoneNotify-Setup-v2.0.9-win-x64.exe`（内置 .NET 10 运行时、投屏组件与 19 键 `Default 默认` 战术方案，支持自定义通用 ADB 服务纯协议直连、多项目 ADB 无损共享复用、多设备智能扫描选机、在线一键覆盖更新、自动嗅探本机已有目录升级并完整保留 `Data/` 数据）。
+- **绿色便携版**：`BluePhoneNotify-Portable-v2.0.9-win-x64.zip`（解压后双击 `PhoneNotify.exe` 即可运行）。
 
 ## 仓库结构
 
@@ -57,7 +57,7 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 # 2. 构建 Release 图形安装包 (Setup.exe) 与绿色便携版 (Portable.zip)
-powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version 2.0.8
+powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version 2.0.9
 ```
 
 打包产物输出至 `artifacts\release\`：

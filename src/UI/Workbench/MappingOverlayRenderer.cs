@@ -112,7 +112,7 @@ internal static class MappingOverlayRenderer
         if (profile.WheelEnabled || wheelSelected)
         {
             var wheelCenter = ViewportMath.NormalizedToCanvas(profile.WheelX, profile.WheelY, imageRect);
-            float wheelRadius = profile.Radius * imageRect.Height;
+            float wheelRadius = profile.Radius * Math.Min(imageRect.Width, imageRect.Height);
             Color? wheelTint = profile.WheelEnabled ? null : ThemePalette.Muted;
 
             DrawCircle(wheelCenter, wheelRadius, "", wheelSelected, wheelTint, softFill: true, dashed: !profile.WheelEnabled);
@@ -272,7 +272,7 @@ internal static class MappingOverlayRenderer
         if (profile.WheelEnabled)
         {
             var wheelCenter = ViewportMath.NormalizedToCanvas(profile.WheelX, profile.WheelY, imageRect);
-            float r = profile.Radius * imageRect.Height;
+            float r = profile.Radius * Math.Min(imageRect.Width, imageRect.Height);
             using var ringPen = new Pen(Color.FromArgb(Math.Max(20, alpha / 2), 120, 140, 175), 1f * scale)
             {
                 DashStyle = DashStyle.Dot
@@ -399,7 +399,7 @@ internal static class MappingOverlayRenderer
         if (profile.WheelEnabled)
         {
             var wheel = ViewportMath.NormalizedToCanvas(profile.WheelX, profile.WheelY, imageRect);
-            float wheelRadius = profile.Radius * imageRect.Height;
+            float wheelRadius = profile.Radius * Math.Min(imageRect.Width, imageRect.Height);
             bool nearHandle = Math.Abs(point.X - (wheel.X + wheelRadius)) < handleHit &&
                               Math.Abs(point.Y - wheel.Y) < handleHit;
 

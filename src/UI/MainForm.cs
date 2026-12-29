@@ -925,9 +925,10 @@ internal sealed class MainForm : Form
 
     private void UpdateWindowTitle()
     {
+        string releaseHint = _workbench.Controller.ActiveProfile.UsesKey(Keys.Escape) ? "F8 释放" : "F8/Esc 释放";
         Text = _workbench.Controller.Mode switch
         {
-            WorkbenchMode.Play => "BluePhoneNotify · 手机模拟器 [游玩捕获中 · F8/Esc 释放]",
+            WorkbenchMode.Play => $"BluePhoneNotify · 手机模拟器 [游玩捕获中 · {releaseHint}]",
             WorkbenchMode.Edit => "BluePhoneNotify · 手机模拟器 [键位编辑]",
             _ => "BluePhoneNotify · 手机模拟器"
         };
