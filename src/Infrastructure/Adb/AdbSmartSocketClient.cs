@@ -188,6 +188,22 @@ internal static class AdbSmartSocketClient
         }
     }
 
+    internal static void ConfigureLongLivedSocket(TcpClient client)
+    {
+        try
+        {
+            client.NoDelay = true;
+            var sock = client.Client;
+            sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            sock.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 15);
+            sock.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 5);
+            sock.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+        }
+        catch
+        {
+        }
+    }
+
     private static async Task<TcpClient> ConnectAndSelectTransportAsync(
         string host,
         int port,
@@ -199,6 +215,7 @@ internal static class AdbSmartSocketClient
         try
         {
             await client.ConnectAsync(host, port, token).ConfigureAwait(false);
+            ConfigureLongLivedSocket(client);
             var stream = client.GetStream();
             string req = string.IsNullOrWhiteSpace(serial) ? "host:transport-any" : $"host:transport:{serial}";
             await WriteSmartRequestAsync(stream, req, token).ConfigureAwait(false);
@@ -220,6 +237,7 @@ internal static class AdbSmartSocketClient
                 try
                 {
                     await modernClient.ConnectAsync(host, port, token).ConfigureAwait(false);
+                    ConfigureLongLivedSocket(modernClient);
                     var mStream = modernClient.GetStream();
                     await WriteSmartRequestAsync(mStream, $"host:tport:serial:{serial}", token).ConfigureAwait(false);
                     string mStatus = await ReadAsciiExactAsync(mStream, 4, token).ConfigureAwait(false);
@@ -603,14 +621,14 @@ internal static class AdbSmartSocketClient
 /// </summary>
 internal sealed class LocalAdbForwardBridge : IDisposable
 {
-    private sealed class ForwardEntry : IDisposable
+    private sealed class ForwardListenerEntry : IDisposable
     {
         public int LocalPort { get; }
         public string SessionTag { get; }
         public TcpListener Listener { get; }
-        public CancellationTokenSource Cts { get; } = new();
+        public CancellationTokenSource AcceptCts { get; } = new();
 
-        public ForwardEntry(int localPort, string sessionTag, TcpListener listener)
+        public ForwardListenerEntry(int localPort, string sessionTag, TcpListener listener)
         {
             LocalPort = localPort;
             SessionTag = sessionTag;
@@ -619,15 +637,42 @@ internal sealed class LocalAdbForwardBridge : IDisposable
 
         public void Dispose()
         {
-            try { Cts.Cancel(); } catch { }
+            try { AcceptCts.Cancel(); } catch { }
             try { Listener.Stop(); } catch { }
-            Cts.Dispose();
+            AcceptCts.Dispose();
+        }
+    }
+
+    private sealed class ActiveTunnelStream : IDisposable
+    {
+        public long Id { get; }
+        public string SessionTag { get; }
+        public TcpClient LocalClient { get; }
+        public TcpClient UpstreamClient { get; }
+        public CancellationTokenSource StreamCts { get; } = new();
+
+        public ActiveTunnelStream(long id, string sessionTag, TcpClient localClient, TcpClient upstreamClient)
+        {
+            Id = id;
+            SessionTag = sessionTag;
+            LocalClient = localClient;
+            UpstreamClient = upstreamClient;
+        }
+
+        public void Dispose()
+        {
+            try { StreamCts.Cancel(); } catch { }
+            try { LocalClient.Dispose(); } catch { }
+            try { UpstreamClient.Dispose(); } catch { }
+            try { StreamCts.Dispose(); } catch { }
         }
     }
 
     public static LocalAdbForwardBridge Shared { get; } = new();
 
-    private readonly ConcurrentDictionary<int, ForwardEntry> _forwards = new();
+    private readonly ConcurrentDictionary<int, ForwardListenerEntry> _forwards = new();
+    private readonly ConcurrentDictionary<long, ActiveTunnelStream> _activeTunnels = new();
+    private long _nextTunnelId;
     private readonly object _controlLock = new();
     private TcpListener? _controlListener;
     private CancellationTokenSource? _controlCts;
@@ -677,7 +722,7 @@ internal sealed class LocalAdbForwardBridge : IDisposable
         listener.Start();
         int boundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
 
-        var entry = new ForwardEntry(boundPort, sessionTag ?? "", listener);
+        var entry = new ForwardListenerEntry(boundPort, sessionTag ?? "", listener);
         if (_forwards.TryRemove(boundPort, out var prev))
         {
             prev.Dispose();
@@ -688,6 +733,11 @@ internal sealed class LocalAdbForwardBridge : IDisposable
         return boundPort;
     }
 
+    /// <summary>
+    /// Stops ONLY the listening port (matching standard 'adb forward --remove tcp:&lt;port&gt;' which scrcpy invokes
+    /// immediately after establishing video_socket and audio_socket!). Already-accepted active video/audio streams
+    /// MUST continue running uninterrupted until the peer disconnects or StopSession is called!
+    /// </summary>
     public void StopForward(int localPort)
     {
         if (_forwards.TryRemove(localPort, out var entry))
@@ -711,23 +761,32 @@ internal sealed class LocalAdbForwardBridge : IDisposable
                 entry.Dispose();
             }
         }
+
+        foreach (var kv in _activeTunnels)
+        {
+            if (string.Equals(kv.Value.SessionTag, sessionTag, StringComparison.Ordinal) &&
+                _activeTunnels.TryRemove(kv.Key, out var tunnel))
+            {
+                tunnel.Dispose();
+            }
+        }
     }
 
-    private static async Task AcceptBridgeConnectionsAsync(
-        ForwardEntry entry,
+    private async Task AcceptBridgeConnectionsAsync(
+        ForwardListenerEntry entry,
         string adbHost,
         int adbPort,
         string serial,
         string remoteService)
     {
-        var token = entry.Cts.Token;
-        while (!token.IsCancellationRequested)
+        var acceptToken = entry.AcceptCts.Token;
+        while (!acceptToken.IsCancellationRequested)
         {
             TcpClient localClient;
             try
             {
-                localClient = await entry.Listener.AcceptTcpClientAsync(token).ConfigureAwait(false);
-                localClient.NoDelay = true;
+                localClient = await entry.Listener.AcceptTcpClientAsync(acceptToken).ConfigureAwait(false);
+                AdbSmartSocketClient.ConfigureLongLivedSocket(localClient);
             }
             catch
             {
@@ -744,7 +803,7 @@ internal sealed class LocalAdbForwardBridge : IDisposable
                     adbPort,
                     serial,
                     remoteService,
-                    token,
+                    CancellationToken.None,
                     TimeSpan.FromSeconds(5)).ConfigureAwait(false);
             }
             catch
@@ -754,26 +813,50 @@ internal sealed class LocalAdbForwardBridge : IDisposable
                 continue;
             }
 
-            var capturedLocal = localClient;
-            var capturedAdb = adbStreamClient;
+            long id = Interlocked.Increment(ref _nextTunnelId);
+            var tunnel = new ActiveTunnelStream(id, entry.SessionTag, localClient, adbStreamClient);
+            _activeTunnels[id] = tunnel;
+
             _ = Task.Run(async () =>
             {
-                using (capturedLocal)
-                using (capturedAdb)
+                var streamToken = tunnel.StreamCts.Token;
+                try
                 {
-                    try
-                    {
-                        var s1 = capturedLocal.GetStream();
-                        var s2 = capturedAdb.GetStream();
-                        var t1 = s1.CopyToAsync(s2, token);
-                        var t2 = s2.CopyToAsync(s1, token);
-                        await Task.WhenAny(t1, t2).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                    }
+                    var sLocal = tunnel.LocalClient.GetStream();
+                    var sUpstream = tunnel.UpstreamClient.GetStream();
+
+                    // Phone -> PC (video/audio stream): completes when scrcpy-server closes or scrcpy.exe closes its socket
+                    var upstreamToLocal = sUpstream.CopyToAsync(sLocal, streamToken);
+                    // PC -> Phone: if scrcpy.exe (--no-control) half-closes SD_SEND with 0-byte FIN, keep Phone -> PC alive!
+                    var localToUpstream = PumpLocalToUpstreamAsync(sLocal, sUpstream, streamToken);
+                    await Task.WhenAny(upstreamToLocal, localToUpstream).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    _activeTunnels.TryRemove(id, out _);
+                    tunnel.Dispose();
                 }
             }, CancellationToken.None);
+        }
+    }
+
+    private static async Task PumpLocalToUpstreamAsync(NetworkStream localStream, NetworkStream upstreamStream, CancellationToken ct)
+    {
+        byte[] buffer = new byte[32 * 1024];
+        while (!ct.IsCancellationRequested)
+        {
+            int n = await localStream.ReadAsync(buffer, ct).ConfigureAwait(false);
+            if (n <= 0)
+            {
+                // Clean half-close (SD_SEND) from local read-only video/audio consumer: do not tear down upstream->local!
+                await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+                return;
+            }
+
+            await upstreamStream.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
         }
     }
 
@@ -848,6 +931,14 @@ internal sealed class LocalAdbForwardBridge : IDisposable
             if (_forwards.TryRemove(kv.Key, out var entry))
             {
                 entry.Dispose();
+            }
+        }
+
+        foreach (var kv in _activeTunnels)
+        {
+            if (_activeTunnels.TryRemove(kv.Key, out var tunnel))
+            {
+                tunnel.Dispose();
             }
         }
 

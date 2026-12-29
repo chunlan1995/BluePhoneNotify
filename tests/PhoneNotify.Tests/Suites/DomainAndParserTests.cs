@@ -803,11 +803,17 @@ internal static class DomainAndParserTests
                                 {
                                     await s.WriteAsync(Encoding.ASCII.GetBytes("OKAY"), proxyCts.Token);
                                     int idx = Interlocked.Increment(ref forwardTunnelConnections);
-                                    // Send connection order index byte ('1' for video, '2' for audio) and echo incoming 4 bytes
+                                    // Send connection order index byte ('1' for video, '2' for audio) and keep echoing 4-byte frames
+                                    // across multiple rounds AFTER 'adb forward --remove' runs!
                                     await s.WriteAsync(new[] { (byte)('0' + idx) }, proxyCts.Token);
                                     byte[] ping = new byte[4];
-                                    await s.ReadExactlyAsync(ping, proxyCts.Token);
-                                    await s.WriteAsync(ping, proxyCts.Token);
+                                    while (!proxyCts.IsCancellationRequested)
+                                    {
+                                        int n = await s.ReadAsync(ping, proxyCts.Token);
+                                        if (n <= 0) break;
+                                        await s.WriteAsync(ping.AsMemory(0, n), proxyCts.Token);
+                                    }
+
                                     return;
                                 }
 
@@ -961,7 +967,9 @@ internal static class DomainAndParserTests
                         $"AdbCliShim forward tcp:0 must return bound local port, got: '{stdOut}'");
                 }
 
-                // Connect video socket (#1) then audio socket (#2) through LocalAdbForwardBridge and verify FIFO order
+                // Connect video socket (#1) then audio socket (#2) through LocalAdbForwardBridge,
+                // then immediately execute 'adb forward --remove tcp:<port>' (exactly as scrcpy v5.0.1 does right after connect!)
+                // and verify active video & audio streams keep flowing uninterrupted while the listener port itself closes!
                 using (var videoSock = new TcpClient { NoDelay = true })
                 using (var audioSock = new TcpClient { NoDelay = true })
                 {
@@ -975,14 +983,53 @@ internal static class DomainAndParserTests
                     await audioSock.GetStream().ReadExactlyAsync(aIdx);
                     Assert.Equal((byte)'2', aIdx[0], "Second forwarded scrcpy socket must be audio (#2)");
 
-                    await videoSock.GetStream().WriteAsync("VID!"u8.ToArray());
-                    await audioSock.GetStream().WriteAsync("AUD!"u8.ToArray());
-                    byte[] vEcho = new byte[4];
-                    byte[] aEcho = new byte[4];
-                    await videoSock.GetStream().ReadExactlyAsync(vEcho);
-                    await audioSock.GetStream().ReadExactlyAsync(aEcho);
-                    Assert.Equal("VID!", Encoding.ASCII.GetString(vEcho));
-                    Assert.Equal("AUD!", Encoding.ASCII.GetString(aEcho));
+                    // Simulate scrcpy calling 'adb -s <serial> forward --remove tcp:<port>' immediately after connecting sockets!
+                    var removePsi = new ProcessStartInfo(selfExe)
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    };
+                    removePsi.Environment[AdbCliShim.ShimEnableEnv] = "1";
+                    removePsi.Environment[AdbCliShim.ShimHostEnv] = "127.0.0.1";
+                    removePsi.Environment[AdbCliShim.ShimPortEnv] = proxyPort.ToString();
+                    removePsi.Environment[AdbCliShim.ShimBridgePortEnv] = bridgeCtrlPort.ToString();
+                    removePsi.Environment[AdbCliShim.ShimSessionEnv] = "test-vid-session";
+                    foreach (string a in new[] { "-s", "127.0.0.1:5555", "forward", "--remove", "tcp:" + forwardedLocalPort })
+                    {
+                        removePsi.ArgumentList.Add(a);
+                    }
+
+                    using (var remProc = Process.Start(removePsi)!)
+                    {
+                        await remProc.WaitForExitAsync();
+                        Assert.Equal(0, remProc.ExitCode);
+                    }
+
+                    // Listener port must now reject new connections
+                    using (var probeClosed = new TcpClient())
+                    {
+                        await Assert.ThrowsAsync<SocketException>(
+                            () => probeClosed.ConnectAsync("127.0.0.1", forwardedLocalPort),
+                            "forward --remove must stop the listening port");
+                    }
+
+                    // CRITICAL: Already-connected video & audio sockets MUST stay alive and continue streaming frames!
+                    for (int frame = 1; frame <= 3; frame++)
+                    {
+                        byte[] vOut = Encoding.ASCII.GetBytes($"V0{frame}!");
+                        byte[] aOut = Encoding.ASCII.GetBytes($"A0{frame}!");
+                        await videoSock.GetStream().WriteAsync(vOut);
+                        await audioSock.GetStream().WriteAsync(aOut);
+
+                        byte[] vEcho = new byte[4];
+                        byte[] aEcho = new byte[4];
+                        await videoSock.GetStream().ReadExactlyAsync(vEcho);
+                        await audioSock.GetStream().ReadExactlyAsync(aEcho);
+                        Assert.Equal($"V0{frame}!", Encoding.ASCII.GetString(vEcho));
+                        Assert.Equal($"A0{frame}!", Encoding.ASCII.GetString(aEcho));
+                    }
                 }
 
                 LocalAdbForwardBridge.Shared.StopSession("test-vid-session");
