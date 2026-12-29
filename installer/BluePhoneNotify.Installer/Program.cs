@@ -44,7 +44,7 @@ internal static class SetupProgram
             }
         }
 
-        string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.1.0";
+        string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.1.1";
 
         if (silent)
         {

@@ -5,7 +5,7 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 ## 核心特性
 
 - **启动即模拟器主工作台**：
-  - **DWM 1:1 物理像素合成 + OpenGL 三线性 Mipmap 超清原画 + 超低延迟音频**：动态将离屏渲染缓冲区与高分屏（125%/150%/200% DPI）画布物理像素 1:1 点对点对齐（通过 `DwmQueryThumbnailSourceSize` 消除跨进程 DPI 缩放与二次重采样发虚），默认启用 OpenGL 3.0+ GPU 三线性 Mipmap 抗锯齿过滤、`原生全分辨率 + H.265 (HEVC) + 40~64 Mbps` 超清原画编码及 USB `RAW 15ms` 无损低延迟音频流（支持 60 / 90 / 120 FPS 与一键超清预设切换）。
+  - **DWM 硬件零拷贝超采样合成 + 超低延迟音画**：基于 Direct3D 11 DXGI 翻转交换链与 `DwmQueryThumbnailSourceSize` 动态超采样物理像素对齐（高分屏 125%/150%/200% DPI 下横竖屏自动扩容至原生全像素渲染缓冲区，彻底消除跨进程 DPI 缩放与低分辨率拉伸发虚），默认启用 `原生全分辨率 + H.264 40~64 Mbps` 超清原画编码及 USB `RAW 15ms` 无损低延迟音频流（支持 60 / 90 / 120 FPS 与一键超清预设切换）。
   - **模拟器侧边快捷控制栏与原生输入法直打**：点击手机画面任意输入框即可直接调用电脑原生输入法（微软拼音 / 搜狗 / 微信输入法等，候选框自动跟随手机点击光标位置）流畅输入中英文与表情；内置多字短语原子合并与剪贴板节流队列，杜绝连打丢字；右侧竖置快捷栏一键控制旋转、通知栏/控制中心、快速截图、MP4 录屏、物理息屏/亮屏、音量加减及 Android 三大导航键（返回 / 桌面 / 多任务），并支持 `.apk` / 普通文件拖入画面自动安装或传输至 `/sdcard/Download`。
 - **专业手游键鼠引擎（FPS / MOBA / RPG）**：
   - **原生 `WM_INPUT` Raw Input 1:1 转向**：无系统指针加速干扰的亚像素平滑视角控制，支持 FPS 准星锁定与 RPG 按住右键转视角，内置开火垂直压枪调节。
@@ -24,8 +24,8 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 ## 安装与下载
 
 前往本仓库 **Releases** 页面下载最新发布包：
-- **图形安装向导（推荐）**：`BluePhoneNotify-Setup-v2.1.0-win-x64.exe`（内置 .NET 10 运行时、投屏组件与 19 键 `Default 默认` 战术方案，支持 1:1 物理像素超清原画投屏、自定义通用 ADB 服务纯协议直连、多项目 ADB 无损共享复用、在线一键覆盖更新并完整保留 `Data/` 数据）。
-- **绿色便携版**：`BluePhoneNotify-Portable-v2.1.0-win-x64.zip`（解压后双击 `PhoneNotify.exe` 即可运行）。
+- **图形安装向导（推荐）**：`BluePhoneNotify-Setup-v2.1.1-win-x64.exe`（内置 .NET 10 运行时、投屏组件与 19 键 `Default 默认` 战术方案，支持 D3D11 DXGI 超采样超清原画投屏、自定义通用 ADB 服务纯协议直连、多项目 ADB 无损共享复用、在线一键覆盖更新并完整保留 `Data/` 数据）。
+- **绿色便携版**：`BluePhoneNotify-Portable-v2.1.1-win-x64.zip`（解压后双击 `PhoneNotify.exe` 即可运行）。
 
 ## 仓库结构
 
@@ -57,7 +57,7 @@ Windows 端商业级深色 **Android USB 手机实时模拟器 · 原生键鼠�
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 # 2. 构建 Release 图形安装包 (Setup.exe) 与绿色便携版 (Portable.zip)
-powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version 2.1.0
+powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version 2.1.1
 ```
 
 打包产物输出至 `artifacts\release\`：

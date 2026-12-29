@@ -34,19 +34,19 @@ internal sealed class EmulatorSettingsStore
                 return new EmulatorSettings();
             }
 
-            // Note: JsonSerializer sets QualitySchemaVersion to property initializer (2) unless explicitly missing in legacy JSON;
-            // check rawJson for "QualitySchemaVersion" so legacy low-bitrate configs (12-16Mbps H.264) auto-upgrade once to Ultra-Clear!
-            if (!rawJson.Contains("\"QualitySchemaVersion\"", StringComparison.Ordinal))
+            // Migrate legacy (< v2) low-bitrate configs OR v2 OpenGL/H.265 auto-migrated configs cleanly to v3 D3D11 + H.264 40Mbps Ultra-Clear!
+            bool missingVersion = !rawJson.Contains("\"QualitySchemaVersion\"", StringComparison.Ordinal);
+            if (missingVersion || loaded.QualitySchemaVersion < EmulatorSettings.CurrentQualitySchemaVersion)
             {
-                if (loaded.VideoBitrateMbps <= 16)
+                if (missingVersion && loaded.VideoBitrateMbps <= 16)
                 {
                     loaded.MaxVideoSize = 0;
                     loaded.VideoBitrateMbps = 40;
-                    loaded.VideoCodec = "h265";
                     loaded.LowLatencyEncoder = false;
                 }
 
-                loaded.MipmapSharpRender = true;
+                // Ensure reliable D3D11VA hardware zero-copy H.264 decode out-of-the-box (especially when physical screen is OFF!)
+                loaded.VideoCodec = "h264";
                 loaded.QualitySchemaVersion = EmulatorSettings.CurrentQualitySchemaVersion;
                 loaded.Normalize();
                 try { Save(loaded); } catch { }

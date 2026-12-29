@@ -157,28 +157,22 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
     public static string[] BuildArguments(string serial, Size screen = default, EmulatorStreamOptions? options = null)
     {
         var opts = options ?? EmulatorStreamOptions.Default;
+        // CRITICAL WINDOWS DWM INVARIANT:
+        // Offscreen windows at (-32000, -32000) MUST use SDL3's default Direct3D 11 DXGI Flip-Model SwapChain (NEVER --render-driver=opengl,
+        // because Win32 wglSwapBuffers clips offscreen GDI DCs to an empty VISRGN, leaving an alpha=0 blank DWM redirection surface!).
         var args = new List<string>(28)
         {
             "--serial=" + serial,
             "--display-id=0",
             "--no-control",
             "--no-power-on",
+            "--no-mipmaps",
             "--video-buffer=0",
             "--window-borderless",
             "--window-x=-32000",
             "--window-y=-32000",
             "--window-title=PhoneNotify - 手机模拟器"
         };
-
-        if (opts.MipmapSharpRender)
-        {
-            // OpenGL 3.0+ enables scrcpy's GPU hardware glGenerateMipmap trilinear filtering for razor-sharp text & UI downscaling!
-            args.Add("--render-driver=opengl");
-        }
-        else
-        {
-            args.Add("--no-mipmaps");
-        }
 
         if (opts.ForceAdbForward)
         {
@@ -259,14 +253,9 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
                 candidates.Add(effective with { VideoCodec = "h264", LowLatencyEncoder = false });
             }
 
-            if (effective.MipmapSharpRender)
-            {
-                candidates.Add(effective with { VideoCodec = "h264", LowLatencyEncoder = false, MipmapSharpRender = false });
-            }
-
             if (effective.AudioEnabled)
             {
-                candidates.Add(effective with { VideoCodec = "h264", LowLatencyEncoder = false, MipmapSharpRender = false, AudioEnabled = false });
+                candidates.Add(effective with { VideoCodec = "h264", LowLatencyEncoder = false, AudioEnabled = false });
             }
 
             Exception? lastErr = null;

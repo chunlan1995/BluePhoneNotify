@@ -23,11 +23,16 @@ internal sealed class LiveVideoSurface : IDisposable
     }
 
     /// <summary>
-    /// Updates the DWM thumbnail mapping and (when enabled) dynamically synchronizes the offscreen scrcpy SDL3
-    /// render target to exact 1:1 physical pixel parity with <paramref name="image"/> so DWM never upscales a low-DPI
-    /// offscreen buffer and scrcpy never letterboxes due to monitor track-height clamping.
+    /// Updates the DWM thumbnail mapping and (when enabled) dynamically synchronizes the offscreen scrcpy D3D11 DXGI
+    /// swapchain size to the full native stream resolution (or viewport physical size, proportionally fitted inside
+    /// Windows track limits) so DWM never upscales a low-DPI buffer and downscales with clean supersampling.
     /// </summary>
-    public bool Update(Rectangle image, Rectangle viewport, bool visible, bool allowSourceResize = true)
+    public bool Update(
+        Rectangle image,
+        Rectangle viewport,
+        bool visible,
+        bool allowSourceResize = true,
+        Size nativeStreamSize = default)
     {
         var clip = Rectangle.Intersect(image, viewport);
         visible &= clip.Width > 0 && clip.Height > 0 && image.Width > 0 && image.Height > 0;
@@ -44,7 +49,7 @@ internal sealed class LiveVideoSurface : IDisposable
 
             if (_syncSourceToViewport && allowSourceResize)
             {
-                scheduledAsyncSourceResize = TrySyncOffscreenSourceSize(image.Size, srcSize);
+                scheduledAsyncSourceResize = TrySyncOffscreenSourceSize(image.Size, nativeStreamSize, srcSize);
                 if (scheduledAsyncSourceResize)
                 {
                     var refreshed = QueryAuthoritativeSourceSize();
@@ -87,7 +92,6 @@ internal sealed class LiveVideoSurface : IDisposable
 
     private Size QueryAuthoritativeSourceSize()
     {
-        // Prefer DwmQueryThumbnailSourceSize (true physical DWM redirection surface pixels, immune to cross-process DPI virtualization!)
         if (_thumbnail != IntPtr.Zero &&
             NativeMethods.DwmQueryThumbnailSourceSize(_thumbnail, out var dwmSize) == 0 &&
             dwmSize.Cx > 0 &&
@@ -104,15 +108,27 @@ internal sealed class LiveVideoSurface : IDisposable
         return Size.Empty;
     }
 
-    private bool TrySyncOffscreenSourceSize(Size targetImageSize, Size currentSourceSize)
+    private bool TrySyncOffscreenSourceSize(Size targetImageSize, Size nativeStreamSize, Size currentSourceSize)
     {
         int maxTrackW = Math.Max(1920, NativeMethods.GetSystemMetrics(NativeMethods.SmCxMaxTrack) - 24);
         int maxTrackH = Math.Max(1080, NativeMethods.GetSystemMetrics(NativeMethods.SmCyMaxTrack) - 24);
 
+        // Supersample at full native phone stream resolution whenever nativeStreamSize has matching orientation,
+        // or at targetImageSize when larger (e.g. fullscreen / zoomed), proportionally fitted to maxTrack!
         double targetW = targetImageSize.Width;
         double targetH = targetImageSize.Height;
+        if (nativeStreamSize.Width > 0 && nativeStreamSize.Height > 0)
+        {
+            bool sameOrientation = (nativeStreamSize.Width >= nativeStreamSize.Height) ==
+                                   (targetImageSize.Width >= targetImageSize.Height);
+            if (sameOrientation &&
+                (nativeStreamSize.Width > targetW || nativeStreamSize.Height > targetH))
+            {
+                targetW = nativeStreamSize.Width;
+                targetH = nativeStreamSize.Height;
+            }
+        }
 
-        // Preserve exact aspect ratio even when zoomed beyond monitor track limits so scrcpy never introduces letterbox bars!
         if (targetW > maxTrackW || targetH > maxTrackH)
         {
             double fit = Math.Min(maxTrackW / targetW, maxTrackH / targetH);
@@ -123,8 +139,8 @@ internal sealed class LiveVideoSurface : IDisposable
         int desiredW = Math.Max(128, ((int)Math.Round(targetW)) & ~1);
         int desiredH = Math.Max(128, ((int)Math.Round(targetH)) & ~1);
 
-        if (Math.Abs(currentSourceSize.Width - desiredW) <= 2 &&
-            Math.Abs(currentSourceSize.Height - desiredH) <= 2)
+        if (Math.Abs(currentSourceSize.Width - desiredW) <= 4 &&
+            Math.Abs(currentSourceSize.Height - desiredH) <= 4)
         {
             _lastRequestedSourceSize = new Size(desiredW, desiredH);
             return false;
@@ -139,7 +155,7 @@ internal sealed class LiveVideoSurface : IDisposable
         _lastRequestedSourceSize = new Size(desiredW, desiredH);
         _lastResizeRequestMs = now;
 
-        const uint flags = NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate | NativeMethods.SwpAsyncWindowPos;
+        const uint flags = NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate | NativeMethods.SwpShowWindow | NativeMethods.SwpAsyncWindowPos;
         _ = NativeMethods.SetWindowPos(_source, IntPtr.Zero, -32000, -32000, desiredW, desiredH, flags);
         return true;
     }
