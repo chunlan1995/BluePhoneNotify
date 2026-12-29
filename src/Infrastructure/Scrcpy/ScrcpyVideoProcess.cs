@@ -46,10 +46,21 @@ internal sealed class ScrcpyVideoProcessFactory : IVideoProcessFactory
         CancellationToken ct = default)
     {
         string scrcpyExe = _tools.EnsureScrcpy();
+        if (_adb.CurrentEndpoint == null)
+        {
+            await _adb.RefreshEndpointAsync(ct).ConfigureAwait(false);
+        }
+
+        // Route scrcpy's ADB invocations through our pure Smart-Socket AdbCliShim + LocalAdbForwardBridge
+        // so scrcpy video & audio work seamlessly over ANY custom Universal ADB Proxy Service or shared ADB version!
+        bool canUseShim = !string.IsNullOrWhiteSpace(Environment.ProcessPath) && File.Exists(Environment.ProcessPath);
         var effectiveOpts = (options ?? EmulatorStreamOptions.Default) with
         {
+            AdbServerHost = _adb.ServerHost,
             AdbServerPort = _adb.ServerPort,
-            AdbUseLibUsb = _adb.UseLibUsb
+            AdbUseLibUsb = _adb.UseLibUsb,
+            UseAdbShim = canUseShim,
+            ForceAdbForward = canUseShim
         };
         return await ScrcpyVideoProcess.StartAsync(scrcpyExe, _adb.ExecutablePath, serial, initialScreen, effectiveOpts, ct)
             .ConfigureAwait(false);
@@ -59,6 +70,7 @@ internal sealed class ScrcpyVideoProcessFactory : IVideoProcessFactory
 internal sealed class ScrcpyVideoProcess : IVideoProcess
 {
     private readonly Process _process;
+    private readonly string _bridgeSessionId;
     private readonly Task<string> _outputTask;
     private int _pendingOrientation = -1;
     private int _disposed;
@@ -88,9 +100,10 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
     public event Action<int>? OrientationDetected;
     public event Action? Exited;
 
-    private ScrcpyVideoProcess(Process process)
+    private ScrcpyVideoProcess(Process process, string bridgeSessionId)
     {
         _process = process;
+        _bridgeSessionId = bridgeSessionId;
         _process.EnableRaisingEvents = true;
         _process.Exited += (_, _) => Exited?.Invoke();
         _outputTask = ReadAllOutputAsync(process);
@@ -157,6 +170,11 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
             "--window-y=-32000",
             "--window-title=PhoneNotify - 手机模拟器"
         };
+
+        if (opts.ForceAdbForward)
+        {
+            args.Add("--force-adb-forward");
+        }
 
         if (opts.AudioEnabled)
         {
@@ -269,9 +287,31 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
-        info.Environment["ADB"] = adbExecutable;
+
+        int effectivePort = options.AdbServerPort is >= 1 and <= 65535 ? options.AdbServerPort : 5037;
+        string effectiveHost = string.IsNullOrWhiteSpace(options.AdbServerHost) ? "127.0.0.1" : options.AdbServerHost.Trim();
+        string bridgeSessionId = Guid.NewGuid().ToString("N");
+
+        bool activateShim = options.UseAdbShim &&
+                            !string.IsNullOrWhiteSpace(Environment.ProcessPath) &&
+                            File.Exists(Environment.ProcessPath);
+        if (activateShim)
+        {
+            int bridgePort = Adb.LocalAdbForwardBridge.Shared.EnsureControlServerStarted();
+            info.Environment["ADB"] = Environment.ProcessPath!;
+            info.Environment[Adb.AdbCliShim.ShimEnableEnv] = "1";
+            info.Environment[Adb.AdbCliShim.ShimHostEnv] = effectiveHost;
+            info.Environment[Adb.AdbCliShim.ShimPortEnv] = effectivePort.ToString();
+            info.Environment[Adb.AdbCliShim.ShimBridgePortEnv] = bridgePort.ToString();
+            info.Environment[Adb.AdbCliShim.ShimSessionEnv] = bridgeSessionId;
+        }
+        else
+        {
+            info.Environment["ADB"] = adbExecutable;
+        }
+
         info.Environment["ADB_LIBUSB"] = options.AdbUseLibUsb ? "1" : "0";
-        info.Environment["ANDROID_ADB_SERVER_PORT"] = (options.AdbServerPort is >= 1024 and <= 65535 ? options.AdbServerPort : 5037).ToString();
+        info.Environment["ANDROID_ADB_SERVER_PORT"] = effectivePort.ToString();
         info.Environment.Remove("ADB_SERVER_SOCKET");
         info.Environment.Remove("ANDROID_ADB_SERVER_ADDRESS");
         info.Environment["SDL_RENDER_VSYNC"] = "0";
@@ -282,7 +322,7 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
         }
 
         var process = Process.Start(info) ?? throw new IOException("无法启动实时投屏进程。");
-        var host = new ScrcpyVideoProcess(process);
+        var host = new ScrcpyVideoProcess(process, bridgeSessionId);
         try
         {
             await host.WaitForWindowAndPrepareAsync(ct).ConfigureAwait(false);
@@ -420,6 +460,7 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
         finally
         {
             _process.Dispose();
+            Adb.LocalAdbForwardBridge.Shared.StopSession(_bridgeSessionId);
         }
     }
 }

@@ -1,25 +1,49 @@
 using System.Diagnostics;
 using System.Globalization;
-using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 
 namespace PhoneNotify.Infrastructure.Adb;
 
 internal sealed record ActiveAdbEndpoint(
+    string Host,
     int Port,
     string ClientExecutablePath,
     int? DaemonPid,
     string? DaemonExecutablePath,
     bool IsDaemonListening,
     bool IsExternalSharedDaemon,
-    int? ProtocolVersion);
+    bool IsCustomProxyDaemon,
+    int? ProtocolVersion)
+{
+    public ActiveAdbEndpoint(
+        int Port,
+        string ClientExecutablePath,
+        int? DaemonPid,
+        string? DaemonExecutablePath,
+        bool IsDaemonListening,
+        bool IsExternalSharedDaemon,
+        int? ProtocolVersion)
+        : this(
+            "127.0.0.1",
+            Port,
+            ClientExecutablePath,
+            DaemonPid,
+            DaemonExecutablePath,
+            IsDaemonListening,
+            IsExternalSharedDaemon,
+            IsCustomProxyDaemon: IsExternalSharedDaemon &&
+                                 (string.IsNullOrWhiteSpace(DaemonExecutablePath) ||
+                                  !string.Equals(Path.GetFileName(DaemonExecutablePath), "adb.exe", StringComparison.OrdinalIgnoreCase)),
+            ProtocolVersion)
+    {
+    }
+}
 
 /// <summary>
-/// Discovers any already-running ADB server on the host PC (across standard port 5037, ANDROID_ADB_SERVER_PORT,
-/// or custom ports owned by other IDE/Unity/SDK adb.exe processes), speaks Google's native ADB TCP smart-socket
-/// multiplex protocol directly on 127.0.0.1:&lt;port&gt;, and matches the exact client adb.exe binary to the running daemon
-/// so multiple projects share ONE ADB server concurrently without version-mismatch kill wars or WinUSB handle conflicts!
+/// Discovers any already-running ADB server OR custom Universal ADB Proxy/Multiplexer Service on the host PC
+/// (across standard port 5037, custom host:port, ADB_SERVER_SOCKET, ANDROID_ADB_SERVER_ADDRESS/PORT, IPv4 &amp; IPv6 dual-stack),
+/// probes via pure TCP smart-socket, and NEVER executes a non-adb.exe proxy server process as a CLI binary!
 /// </summary>
 internal static class AdbEndpointResolver
 {
@@ -57,182 +81,300 @@ internal static class AdbEndpointResolver
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
 
-    /// <summary>
-    /// Queries 'host:devices-l' directly over the ADB server's TCP smart-socket multiplexer on 127.0.0.1:&lt;port&gt;
-    /// (zero adb.exe child process creation, 100% version-agnostic, never triggers 'server version doesn't match; killing...').
-    /// </summary>
+    public static bool IsLoopbackHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return true;
+        }
+
+        string h = host.Trim();
+        return string.Equals(h, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(h, "localhost", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(h, "::1", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(h, "[::1]", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool TryParseHostPort(string? input, out string host, out int port)
+    {
+        host = "127.0.0.1";
+        port = AdbClient.DefaultAdbPort;
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            return false;
+        }
+
+        string s = input.Trim();
+        if (s.StartsWith("tcp:", StringComparison.OrdinalIgnoreCase))
+        {
+            s = s["tcp:".Length..].Trim();
+        }
+
+        if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int onlyPort) &&
+            onlyPort is >= 1 and <= 65535)
+        {
+            port = onlyPort;
+            return true;
+        }
+
+        if (s.StartsWith('['))
+        {
+            int closeBracket = s.IndexOf(']');
+            if (closeBracket > 1)
+            {
+                string ipv6 = s[1..closeBracket];
+                if (closeBracket + 1 == s.Length)
+                {
+                    host = ipv6;
+                    return true;
+                }
+
+                if (s[closeBracket + 1] == ':' &&
+                    int.TryParse(s[(closeBracket + 2)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int v6Port) &&
+                    v6Port is >= 1 and <= 65535)
+                {
+                    host = ipv6;
+                    port = v6Port;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        int lastColon = s.LastIndexOf(':');
+        if (lastColon > 0 && lastColon < s.Length - 1)
+        {
+            if (int.TryParse(s[(lastColon + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedPort) &&
+                parsedPort is >= 1 and <= 65535)
+            {
+                host = s[..lastColon].Trim();
+                port = parsedPort;
+                return !string.IsNullOrWhiteSpace(host);
+            }
+        }
+
+        if (!s.Contains(':') && !s.Contains(' '))
+        {
+            host = s;
+            return true;
+        }
+
+        return false;
+    }
+
+    public static Task<(bool Ok, string Payload)> TryQuerySmartSocketAsync(
+        int port,
+        string service,
+        int timeoutMs = 1500,
+        CancellationToken ct = default) =>
+        TryQuerySmartSocketAsync("127.0.0.1", port, service, timeoutMs, ct);
+
     public static async Task<(bool Ok, string Payload)> TryQuerySmartSocketAsync(
+        string host,
         int port,
         string service,
         int timeoutMs = 1500,
         CancellationToken ct = default)
     {
-        try
+        if (string.Equals(service, "host:devices-l", StringComparison.OrdinalIgnoreCase))
         {
-            using var client = new TcpClient { NoDelay = true };
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            linked.CancelAfter(timeoutMs);
-
-            await client.ConnectAsync("127.0.0.1", port, linked.Token).ConfigureAwait(false);
-            var stream = client.GetStream();
-
-            byte[] svcBytes = Encoding.UTF8.GetBytes(service);
-            byte[] headerBytes = Encoding.ASCII.GetBytes(svcBytes.Length.ToString("x4", CultureInfo.InvariantCulture));
-            byte[] request = new byte[4 + svcBytes.Length];
-            Buffer.BlockCopy(headerBytes, 0, request, 0, 4);
-            Buffer.BlockCopy(svcBytes, 0, request, 4, svcBytes.Length);
-
-            await stream.WriteAsync(request, linked.Token).ConfigureAwait(false);
-
-            byte[] statusBuf = new byte[4];
-            await stream.ReadExactlyAsync(statusBuf, linked.Token).ConfigureAwait(false);
-            string status = Encoding.ASCII.GetString(statusBuf);
-
-            byte[] lenBuf = new byte[4];
-            await stream.ReadExactlyAsync(lenBuf, linked.Token).ConfigureAwait(false);
-            string lenHex = Encoding.ASCII.GetString(lenBuf);
-            if (!int.TryParse(lenHex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int payloadLen) ||
-                payloadLen < 0 ||
-                payloadLen > 4 * 1024 * 1024)
-            {
-                return (false, "");
-            }
-
-            if (payloadLen == 0)
-            {
-                return (status == "OKAY", "");
-            }
-
-            byte[] payloadBuf = new byte[payloadLen];
-            await stream.ReadExactlyAsync(payloadBuf, linked.Token).ConfigureAwait(false);
-            string payload = Encoding.UTF8.GetString(payloadBuf);
-            return (status == "OKAY", payload);
+            return await AdbSmartSocketClient.TryQueryDevicesListAsync(host, port, timeoutMs, ct).ConfigureAwait(false);
         }
-        catch
-        {
-            return (false, "");
-        }
+
+        return await AdbSmartSocketClient.TryQueryHostAsync(host, port, service, timeoutMs, ct).ConfigureAwait(false);
     }
 
-    public static async Task<int?> ProbeAdbDaemonVersionAsync(int port, int timeoutMs = 450, CancellationToken ct = default)
+    public static Task<int?> ProbeAdbDaemonVersionAsync(int port, int timeoutMs = 450, CancellationToken ct = default) =>
+        ProbeAdbDaemonVersionAsync("127.0.0.1", port, timeoutMs, ct);
+
+    public static async Task<int?> ProbeAdbDaemonVersionAsync(
+        string host,
+        int port,
+        int timeoutMs = 550,
+        CancellationToken ct = default)
     {
-        var (ok, payload) = await TryQuerySmartSocketAsync(port, "host:version", timeoutMs, ct).ConfigureAwait(false);
-        if (!ok || payload.Length < 4)
+        var (ok, payload) = await AdbSmartSocketClient.TryQueryHostAsync(host, port, "host:version", timeoutMs, ct)
+            .ConfigureAwait(false);
+        if (ok)
         {
-            return null;
+            string trimmed = payload.Trim();
+            if (trimmed.Length > 0 && int.TryParse(trimmed, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int ver))
+            {
+                return ver;
+            }
+
+            // Custom Universal ADB Service returned OKAY with non-hex version label -> treat as valid custom proxy (version 0)
+            return 0;
         }
 
-        return int.TryParse(payload.Trim(), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int ver)
-            ? ver
-            : null;
+        // Fallback: minimalist custom Universal ADB Service that implements 'host:devices' / 'host:devices-l' without 'host:version'
+        var devProbe = await AdbSmartSocketClient.TryQueryDevicesListAsync(host, port, timeoutMs, ct).ConfigureAwait(false);
+        if (devProbe.Ok)
+        {
+            return 0;
+        }
+
+        return null;
     }
+
+    public static Task<ActiveAdbEndpoint> DiscoverOrSelectEndpointAsync(
+        string bundledAdbPath,
+        int preferredPort,
+        bool preferSharedExistingDaemon,
+        CancellationToken ct = default) =>
+        DiscoverOrSelectEndpointAsync(bundledAdbPath, "127.0.0.1", preferredPort, preferSharedExistingDaemon, ct);
 
     public static async Task<ActiveAdbEndpoint> DiscoverOrSelectEndpointAsync(
         string bundledAdbPath,
+        string? preferredHost,
         int preferredPort,
         bool preferSharedExistingDaemon,
         CancellationToken ct = default)
     {
         string normalizedBundled = Path.GetFullPath(bundledAdbPath);
         string bundledDir = Path.GetDirectoryName(normalizedBundled) ?? "";
+        string cleanPreferredHost = string.IsNullOrWhiteSpace(preferredHost) ? "127.0.0.1" : preferredHost.Trim();
+        int targetPort = preferredPort is >= 1 and <= 65535 ? preferredPort : AdbClient.DefaultAdbPort;
+
         var listeners = GetIpv4TcpListenersWithPid();
+        var candidates = new List<(string Host, int Port)>();
+
+        void AddCandidate(string h, int p)
+        {
+            if (string.IsNullOrWhiteSpace(h) || p is < 1 or > 65535)
+            {
+                return;
+            }
+
+            string nh = h.Trim();
+            if (!candidates.Any(c => c.Port == p && string.Equals(c.Host, nh, StringComparison.OrdinalIgnoreCase)))
+            {
+                candidates.Add((nh, p));
+            }
+        }
+
+        // 1. If user explicitly configured a non-default host or custom port, check it FIRST!
+        if (!IsLoopbackHost(cleanPreferredHost) || targetPort != AdbClient.DefaultAdbPort)
+        {
+            AddCandidate(cleanPreferredHost, targetPort);
+        }
 
         if (preferSharedExistingDaemon)
         {
-            // Build candidate ports in priority order:
-            // 1) Global ANDROID_ADB_SERVER_PORT (if set by user's dev environment)
-            // 2) Standard port 5037
-            // 3) Preferred port from settings
-            // 4) Any other TCP port currently listened on by an adb-family process!
-            var candidatePorts = new List<int>();
-            void AddCandidate(int p)
+            // 2. Global ADB_SERVER_SOCKET (e.g. tcp:127.0.0.1:5037) or ANDROID_ADB_SERVER_ADDRESS / PORT
+            if (TryParseHostPort(Environment.GetEnvironmentVariable("ADB_SERVER_SOCKET"), out string sockHost, out int sockPort))
             {
-                if (p is >= 1024 and <= 65535 && !candidatePorts.Contains(p))
-                {
-                    candidatePorts.Add(p);
-                }
+                AddCandidate(sockHost, sockPort);
             }
 
-            if (int.TryParse(Environment.GetEnvironmentVariable("ANDROID_ADB_SERVER_PORT"), out int envPort))
+            string? envAddr = Environment.GetEnvironmentVariable("ANDROID_ADB_SERVER_ADDRESS");
+            int envPort = int.TryParse(Environment.GetEnvironmentVariable("ANDROID_ADB_SERVER_PORT"), out int ep) && ep is >= 1 and <= 65535
+                ? ep
+                : AdbClient.DefaultAdbPort;
+            if (!string.IsNullOrWhiteSpace(envAddr) || Environment.GetEnvironmentVariable("ANDROID_ADB_SERVER_PORT") != null)
             {
-                AddCandidate(envPort);
+                AddCandidate(string.IsNullOrWhiteSpace(envAddr) ? "127.0.0.1" : envAddr, envPort);
             }
 
-            AddCandidate(AdbClient.DefaultAdbPort);
-            AddCandidate(preferredPort);
+            // 3. Standard port 5037 on IPv4 loopback (and IPv6 ::1 if service bound AF_INET6 only!)
+            AddCandidate(cleanPreferredHost, targetPort);
+            AddCandidate("127.0.0.1", AdbClient.DefaultAdbPort);
+            AddCandidate("::1", AdbClient.DefaultAdbPort);
 
+            // 4. Any other local IPv4 TCP port owned by an adb-family executable
             foreach (var (port, pid) in listeners)
             {
                 string? exe = TryGetProcessExecutablePath(pid);
                 if (!string.IsNullOrEmpty(exe) && IsAdbFamilyExecutable(exe))
                 {
-                    AddCandidate(port);
+                    AddCandidate("127.0.0.1", port);
                 }
-            }
-
-            foreach (int port in candidatePorts)
-            {
-                if (!listeners.TryGetValue(port, out int ownerPid))
-                {
-                    continue;
-                }
-
-                int? protoVer = await ProbeAdbDaemonVersionAsync(port, timeoutMs: 400, ct).ConfigureAwait(false);
-                if (!protoVer.HasValue)
-                {
-                    continue;
-                }
-
-                string? daemonExe = TryGetProcessExecutablePath(ownerPid);
-                bool isExternal = !string.IsNullOrEmpty(daemonExe)
-                    ? !Path.GetFullPath(daemonExe).StartsWith(bundledDir, StringComparison.OrdinalIgnoreCase)
-                    : true;
-
-                // Match client executable to the running daemon's own adb.exe binary when accessible so CLI calls
-                // (adb forward / adb push / scrcpy) have the exact same version and NEVER kill the shared daemon!
-                string clientExe = !string.IsNullOrEmpty(daemonExe) && File.Exists(daemonExe)
-                    ? daemonExe
-                    : normalizedBundled;
-
-                return new ActiveAdbEndpoint(
-                    Port: port,
-                    ClientExecutablePath: clientExe,
-                    DaemonPid: ownerPid,
-                    DaemonExecutablePath: daemonExe,
-                    IsDaemonListening: true,
-                    IsExternalSharedDaemon: isExternal,
-                    ProtocolVersion: protoVer);
             }
         }
-
-        // If preferredPort itself is already listening (e.g. our own daemon), check it
-        int targetPort = preferredPort is >= 1024 and <= 65535 ? preferredPort : AdbClient.DefaultAdbPort;
-        if (listeners.TryGetValue(targetPort, out int existingPid))
+        else
         {
-            int? ver = await ProbeAdbDaemonVersionAsync(targetPort, timeoutMs: 400, ct).ConfigureAwait(false);
-            if (ver.HasValue)
+            AddCandidate(cleanPreferredHost, targetPort);
+            if (IsLoopbackHost(cleanPreferredHost))
             {
-                string? daemonExe = TryGetProcessExecutablePath(existingPid);
-                bool isExternal = !string.IsNullOrEmpty(daemonExe) &&
-                                  !Path.GetFullPath(daemonExe).StartsWith(bundledDir, StringComparison.OrdinalIgnoreCase);
-                string clientExe = isExternal && !string.IsNullOrEmpty(daemonExe) && File.Exists(daemonExe)
-                    ? daemonExe
-                    : normalizedBundled;
-                return new ActiveAdbEndpoint(targetPort, clientExe, existingPid, daemonExe, true, isExternal, ver);
+                AddCandidate("::1", targetPort);
             }
         }
 
-        // No running ADB server found anywhere on the system -> default to standard port 5037 with bundled adb.exe
-        // so any other project started later can also share this standard 5037 daemon!
-        int cleanPort = preferSharedExistingDaemon ? AdbClient.DefaultAdbPort : targetPort;
+        // CRITICAL: Always probe candidates directly over TCP (never skip just because GetExtendedTcpTable(AF_INET)
+        // didn't list the port — Go/Node/.NET/Java Universal ADB Services often bind dual-stack IPv6 [::]:5037!).
+        foreach (var (candHost, candPort) in candidates)
+        {
+            int timeout = IsLoopbackHost(candHost) ? 450 : 1200;
+            int? protoVer = await ProbeAdbDaemonVersionAsync(candHost, candPort, timeout, ct).ConfigureAwait(false);
+            if (!protoVer.HasValue)
+            {
+                continue;
+            }
+
+            return BuildResolvedEndpoint(candHost, candPort, protoVer.Value, listeners, normalizedBundled, bundledDir);
+        }
+
+        // No running ADB server or proxy found -> default to standard port 5037 (or user's explicit host:port)
+        string fallbackHost = !IsLoopbackHost(cleanPreferredHost) ? cleanPreferredHost : "127.0.0.1";
+        int fallbackPort = !IsLoopbackHost(cleanPreferredHost)
+            ? targetPort
+            : (preferSharedExistingDaemon ? AdbClient.DefaultAdbPort : targetPort);
+
         return new ActiveAdbEndpoint(
-            Port: cleanPort,
+            Host: fallbackHost,
+            Port: fallbackPort,
             ClientExecutablePath: normalizedBundled,
             DaemonPid: null,
             DaemonExecutablePath: null,
             IsDaemonListening: false,
-            IsExternalSharedDaemon: false,
+            IsExternalSharedDaemon: !IsLoopbackHost(fallbackHost),
+            IsCustomProxyDaemon: !IsLoopbackHost(fallbackHost),
             ProtocolVersion: null);
+    }
+
+    private static ActiveAdbEndpoint BuildResolvedEndpoint(
+        string host,
+        int port,
+        int protoVer,
+        Dictionary<int, int> ipv4Listeners,
+        string normalizedBundled,
+        string bundledDir)
+    {
+        int? ownerPid = null;
+        string? daemonExe = null;
+        if (IsLoopbackHost(host) && ipv4Listeners.TryGetValue(port, out int pid) && pid > 0)
+        {
+            ownerPid = pid;
+            daemonExe = TryGetProcessExecutablePath(pid);
+        }
+
+        bool isLoopback = IsLoopbackHost(host);
+        bool isOurBundledDaemon = isLoopback &&
+                                  !string.IsNullOrEmpty(daemonExe) &&
+                                  !string.IsNullOrEmpty(bundledDir) &&
+                                  Path.GetFullPath(daemonExe).StartsWith(bundledDir, StringComparison.OrdinalIgnoreCase);
+
+        bool isExternal = !isOurBundledDaemon;
+        bool isRealAdbExe = !string.IsNullOrEmpty(daemonExe) &&
+                            File.Exists(daemonExe) &&
+                            string.Equals(Path.GetFileName(daemonExe), "adb.exe", StringComparison.OrdinalIgnoreCase);
+
+        // CRITICAL FIX: NEVER use a custom Universal ADB Proxy Service executable (e.g. UniversalAdb.exe / python.exe / node.exe)
+        // as ClientExecutablePath! Only use daemonExe if it is genuinely 'adb.exe', otherwise keep normalizedBundled.
+        string clientExe = isRealAdbExe ? daemonExe! : normalizedBundled;
+        bool isCustomProxy = isExternal && (!isLoopback || !isRealAdbExe || protoVer != 41);
+
+        return new ActiveAdbEndpoint(
+            Host: host,
+            Port: port,
+            ClientExecutablePath: clientExe,
+            DaemonPid: ownerPid,
+            DaemonExecutablePath: daemonExe,
+            IsDaemonListening: true,
+            IsExternalSharedDaemon: isExternal,
+            IsCustomProxyDaemon: isCustomProxy,
+            ProtocolVersion: protoVer);
     }
 
     public static Dictionary<int, int> GetIpv4TcpListenersWithPid()

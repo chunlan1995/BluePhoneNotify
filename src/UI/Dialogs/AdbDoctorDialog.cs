@@ -47,7 +47,13 @@ internal sealed class AdbDoctorDialog : Form
         Text = "默认优先探测并复用电脑上已有的 ADB 守护进程（一个 ADB 同时服务多个项目，互不抢占 USB 句柄）。"
     };
 
-    private readonly ModernButton _attachSharedBtn = ModernButton.Create("🔗 探测并无损复用已有 ADB (推荐)", primary: true);
+    private readonly ModernSearchBox _endpointInput = new()
+    {
+        PrefixIcon = "⇄",
+        PlaceholderText = "127.0.0.1:5037 (支持自定义通用 ADB 服务 host:port)"
+    };
+    private readonly ModernButton _connectCustomEndpointBtn = ModernButton.Create("接入指定地址", compact: true);
+    private readonly ModernButton _attachSharedBtn = ModernButton.Create("🔗 探测并接入通用 / 已有 ADB (推荐)", primary: true);
     private readonly ModernButton _resetAllBtn = ModernButton.Create("⚡ 强制重启修复 ADB");
     private readonly ModernButton _togglePortBtn = ModernButton.Create("切换免冲突端口 (15037)", compact: true);
     private readonly ModernButton _toggleBackendBtn = ModernButton.Create("切换 USB 后端", compact: true);
@@ -78,8 +84,8 @@ internal sealed class AdbDoctorDialog : Form
         Icon = BrandVisuals.AppIcon;
         Font = Typography.Body;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(S(680), S(540));
-        MinimumSize = new Size(S(600), S(470));
+        ClientSize = new Size(S(680), S(575));
+        MinimumSize = new Size(S(600), S(500));
         MaximizeBox = false;
         MinimizeBox = false;
         BackColor = ThemePalette.Background;
@@ -142,7 +148,7 @@ internal sealed class AdbDoctorDialog : Form
         listFrame.Controls.Add(_itemsHost);
         root.Controls.Add(listFrame, 0, 1);
 
-        // Row 2: Option checkbox + Secondary repair actions bar
+        // Row 2: Universal ADB Service endpoint bar + Option checkbox + Secondary repair actions bar
         var optionsPanel = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -152,6 +158,29 @@ internal sealed class AdbDoctorDialog : Form
             WrapContents = false,
             Margin = new Padding(0, 0, 0, S(8))
         };
+
+        var endpointRow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = false,
+            Margin = new Padding(0, 0, 0, S(8))
+        };
+        var endpointLabel = new Label
+        {
+            Text = "通用 ADB 服务地址：",
+            AutoSize = true,
+            Font = Typography.SmallBold,
+            ForeColor = ThemePalette.TextSecondary,
+            Margin = new Padding(0, S(6), S(6), 0)
+        };
+        _endpointInput.Size = new Size(S(245), S(28));
+        _endpointInput.Margin = new Padding(0, 0, S(8), 0);
+        _endpointInput.QueryText = $"{_workbench.Settings.AdbServerHost}:{_workbench.Settings.AdbServerPort}";
+        _connectCustomEndpointBtn.Margin = Padding.Empty;
+        endpointRow.Controls.AddRange([endpointLabel, _endpointInput, _connectCustomEndpointBtn]);
+        optionsPanel.Controls.Add(endpointRow);
+
         _killExternalCheck.BackColor = ThemePalette.Background;
         _killExternalCheck.Margin = new Padding(0, 0, 0, S(8));
         optionsPanel.Controls.Add(_killExternalCheck);
@@ -208,7 +237,16 @@ internal sealed class AdbDoctorDialog : Form
     {
         _recheckBtn.Click += (_, _) => UiAsyncHelper.RunSafe(this, () => RunInspectionUiAsync());
 
-        _attachSharedBtn.Click += (_, _) => UiAsyncHelper.RunSafe(this, ExecuteAttachSharedAdbAsync);
+        _attachSharedBtn.Click += (_, _) => UiAsyncHelper.RunSafe(this, () => ExecuteAttachSharedAdbAsync(useInputEndpoint: false));
+        _connectCustomEndpointBtn.Click += (_, _) => UiAsyncHelper.RunSafe(this, () => ExecuteAttachSharedAdbAsync(useInputEndpoint: true));
+        _endpointInput.InputKeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.SuppressKeyPress = true;
+                UiAsyncHelper.RunSafe(this, () => ExecuteAttachSharedAdbAsync(useInputEndpoint: true));
+            }
+        };
 
         // Full restart restores standard port 5037 + recommended native WinUSB backend (ADB_LIBUSB=0)
         _resetAllBtn.Click += (_, _) => UiAsyncHelper.RunSafe(this, () =>
@@ -311,14 +349,31 @@ internal sealed class AdbDoctorDialog : Form
         };
     }
 
-    private async Task ExecuteAttachSharedAdbAsync()
+    private async Task ExecuteAttachSharedAdbAsync(bool useInputEndpoint)
     {
         if (_busy)
         {
             return;
         }
 
-        SetBusy(true, "正在探测并无损接入电脑上已运行的共享 ADB 服务…");
+        string? customHost = null;
+        int? customPort = null;
+        if (useInputEndpoint)
+        {
+            if (!AdbEndpointResolver.TryParseHostPort(_endpointInput.QueryText, out string parsedHost, out int parsedPort))
+            {
+                _actionStatus.ForeColor = ThemePalette.Danger;
+                _actionStatus.Text = "服务地址格式无效，请输入如 127.0.0.1:5037 的 host:port 地址。";
+                return;
+            }
+
+            customHost = parsedHost;
+            customPort = parsedPort;
+        }
+
+        SetBusy(true, useInputEndpoint
+            ? $"正在接入通用 ADB 服务 ({customHost}:{customPort})…"
+            : "正在探测并无损接入电脑上已运行的通用 / 共享 ADB 服务…");
         SetPollingSuspended(true);
         bool ok = false;
         try
@@ -329,9 +384,17 @@ internal sealed class AdbDoctorDialog : Form
                 {
                     _actionStatus.ForeColor = ThemePalette.AccentHover;
                     _actionStatus.Text = step;
-                }));
+                }),
+                customHostOverride: customHost,
+                customPortOverride: customPort);
 
-            _workbench.ApplyAdbConfiguration(res.EffectivePort, useLibUsb: false, preferSharedAdb: true);
+            bool isDefaultShared = AdbEndpointResolver.IsLoopbackHost(res.EffectiveHost) && res.EffectivePort == AdbClient.DefaultAdbPort;
+            _workbench.ApplyAdbConfiguration(
+                res.EffectivePort,
+                useLibUsb: false,
+                preferSharedAdb: isDefaultShared,
+                host: res.EffectiveHost);
+            _endpointInput.QueryText = $"{res.EffectiveHost}:{res.EffectivePort}";
             ok = res.Success;
             _actionStatus.ForeColor = res.Success ? ThemePalette.Success : ThemePalette.Warning;
             _actionStatus.Text = res.Message;
@@ -341,7 +404,7 @@ internal sealed class AdbDoctorDialog : Form
         catch (Exception ex)
         {
             _actionStatus.ForeColor = ThemePalette.Danger;
-            _actionStatus.Text = "接入共享 ADB 失败：" + ex.Message;
+            _actionStatus.Text = "接入通用 / 共享 ADB 失败：" + ex.Message;
         }
         finally
         {
@@ -378,7 +441,8 @@ internal sealed class AdbDoctorDialog : Form
                 }));
 
             // Persist effective port, USB backend, and shared mode into EmulatorSettings
-            _workbench.ApplyAdbConfiguration(result.EffectivePort, result.EffectiveUseLibUsb, preferSharedAdb: preferShared);
+            _workbench.ApplyAdbConfiguration(result.EffectivePort, result.EffectiveUseLibUsb, preferSharedAdb: preferShared, host: "127.0.0.1");
+            _endpointInput.QueryText = $"127.0.0.1:{result.EffectivePort}";
             ok = result.Success;
 
             _actionStatus.ForeColor = result.Success ? ThemePalette.Success : ThemePalette.Danger;
@@ -434,13 +498,19 @@ internal sealed class AdbDoctorDialog : Form
             _headerSummary.Text = $"✓ ADB 通道健康 · 已识别 {report.DetectedDevices.Count} 台设备";
         }
 
-        string modeLabel = report.IsSharingExternalDaemon
-            ? "多项目共享分流 (已无损复用其他项目的 ADB)"
-            : (report.UseLibUsb ? "LibUSB (ADB_LIBUSB=1)" : "WinUSB 原生驱动 (ADB_LIBUSB=0 · 支持多项目共享)");
+        string modeLabel = report.IsCustomProxyDaemon
+            ? "通用 ADB 服务纯协议直连 (全链路免转发兼容)"
+            : report.IsSharingExternalDaemon
+                ? "多项目共享分流 (已无损复用其他项目的 ADB)"
+                : (report.UseLibUsb ? "LibUSB (ADB_LIBUSB=1)" : "WinUSB 原生驱动 (ADB_LIBUSB=0 · 支持多项目共享)");
         _portAndBackendBadge.Text =
-            $"当前端口: 127.0.0.1:{report.ActivePort}" +
-            (report.ActivePort != AdbClient.DefaultAdbPort ? " (独立端口)" : " (标准共享端口)") +
+            $"当前服务: {report.ActiveHost}:{report.ActivePort}" +
+            (report.ActivePort != AdbClient.DefaultAdbPort ? " (自定义端口)" : " (标准共享端口)") +
             $"   |   运行模式: {modeLabel}";
+        if (!_endpointInput.InnerTextBox.Focused)
+        {
+            _endpointInput.QueryText = $"{report.ActiveHost}:{report.ActivePort}";
+        }
 
         RenderReportItems(report);
     }
@@ -550,6 +620,8 @@ internal sealed class AdbDoctorDialog : Form
     {
         _busy = busy;
         _attachSharedBtn.Enabled = !busy;
+        _connectCustomEndpointBtn.Enabled = !busy;
+        _endpointInput.Enabled = !busy;
         _resetAllBtn.Enabled = !busy;
         _togglePortBtn.Enabled = !busy;
         _toggleBackendBtn.Enabled = !busy;

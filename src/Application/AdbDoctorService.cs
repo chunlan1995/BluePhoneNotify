@@ -24,9 +24,11 @@ internal sealed record AdbDiagnosticItem(
 
 internal sealed record AdbDiagnosticReport(
     DateTimeOffset CheckedAt,
+    string ActiveHost,
     int ActivePort,
     bool UseLibUsb,
     bool IsSharingExternalDaemon,
+    bool IsCustomProxyDaemon,
     string? SharedDaemonExePath,
     IReadOnlyList<AdbDiagnosticItem> Items,
     IReadOnlyList<AdbDeviceEntry> DetectedDevices,
@@ -39,10 +41,12 @@ internal sealed record AdbDiagnosticReport(
     {
         var sb = new StringBuilder();
         sb.AppendLine($"BluePhoneNotify ADB 配置诊断报告 ({CheckedAt:yyyy-MM-dd HH:mm:ss})");
-        string modeDesc = IsSharingExternalDaemon
-            ? $"多项目共享分流模式 (复用既有 ADB · {SharedDaemonExePath ?? "外部守护进程"})"
-            : (UseLibUsb ? "内置守护进程 · LibUSB (ADB_LIBUSB=1)" : "内置守护进程 · WinUSB 原生 (ADB_LIBUSB=0)");
-        sb.AppendLine($"当前服务端口: 127.0.0.1:{ActivePort} | 运行模式: {modeDesc}");
+        string modeDesc = IsCustomProxyDaemon
+            ? $"通用 ADB 转接/代理服务纯协议直连 ({SharedDaemonExePath ?? "自定义通用服务"})"
+            : IsSharingExternalDaemon
+                ? $"多项目共享分流模式 (复用既有 ADB · {SharedDaemonExePath ?? "外部守护进程"})"
+                : (UseLibUsb ? "内置守护进程 · LibUSB (ADB_LIBUSB=1)" : "内置守护进程 · WinUSB 原生 (ADB_LIBUSB=0)");
+        sb.AppendLine($"当前服务地址: {ActiveHost}:{ActivePort} | 运行模式: {modeDesc}");
         sb.AppendLine(new string('-', 60));
         foreach (var item in Items)
         {
@@ -91,6 +95,7 @@ internal sealed class AdbDoctorService
     {
         var items = new List<AdbDiagnosticItem>(6);
         var endpoint = await _adb.RefreshEndpointAsync(ct).ConfigureAwait(false);
+        string host = endpoint.Host;
         int port = endpoint.Port;
         bool useLibUsb = _adb.UseLibUsb;
 
@@ -124,7 +129,8 @@ internal sealed class AdbDoctorService
         {
             if (endpoint.IsDaemonListening)
             {
-                var (sockOk, sockPayload) = await AdbEndpointResolver.TryQuerySmartSocketAsync(port, "host:devices-l", 1800, ct).ConfigureAwait(false);
+                var (sockOk, sockPayload) = await AdbEndpointResolver.TryQuerySmartSocketAsync(host, port, "host:devices-l", 1800, ct)
+                    .ConfigureAwait(false);
                 if (sockOk)
                 {
                     snapshot = AdbDeviceListParser.Parse(sockPayload);
@@ -211,18 +217,23 @@ internal sealed class AdbDoctorService
         {
             string summary = string.Join("、", snapshot.Entries.Select(e => e.FormatSelectorText(includeShortSerial: snapshot.Entries.Count > 1)));
             bool anyUnauthOrOffline = snapshot.HasUnauthorized || snapshot.HasOffline;
+            string modeBadge = endpoint.IsCustomProxyDaemon
+                ? "通用 ADB 服务纯协议直连"
+                : (endpoint.IsExternalSharedDaemon ? "多项目共享复用" : "内置 WinUSB 守护进程");
             items.Add(new AdbDiagnosticItem(
                 "ADB 设备枚举与多服务复用",
                 anyUnauthOrOffline && !snapshot.Entries.Any(e => e.IsReady) ? AdbCheckSeverity.Warning : AdbCheckSeverity.Healthy,
-                $"已枚举到 {snapshot.Entries.Count} 台设备 ({(endpoint.IsExternalSharedDaemon ? "多项目共享复用" : "内置 WinUSB 守护进程")})",
+                $"已枚举到 {snapshot.Entries.Count} 台设备 ({modeBadge})",
                 summary));
         }
 
         return new AdbDiagnosticReport(
             DateTimeOffset.Now,
+            host,
             port,
             useLibUsb,
             endpoint.IsExternalSharedDaemon,
+            endpoint.IsCustomProxyDaemon,
             endpoint.DaemonExecutablePath,
             items,
             snapshot.Entries,
@@ -230,30 +241,39 @@ internal sealed class AdbDoctorService
     }
 
     /// <summary>
-    /// Non-destructive shared ADB attach: discovers any existing running ADB server on the PC (e.g. port 5037 from Unity / IDE),
-    /// matches client binary &amp; port, and multiplexes onto it WITHOUT calling kill-server or terminating external processes!
+    /// Non-destructive shared / Universal ADB Service attach: discovers or connects directly to any existing running ADB server
+    /// or custom Universal ADB Proxy Service on the PC (or custom host:port) using pure Smart-Socket protocol without kill-server!
     /// </summary>
-    public async Task<(bool Success, int EffectivePort, bool IsSharedExternal, string Message)> AttachAndReuseExistingAdbAsync(
+    public async Task<(bool Success, string EffectiveHost, int EffectivePort, bool IsSharedExternal, string Message)> AttachAndReuseExistingAdbAsync(
         Func<Task>? stopActiveStream,
         Action<string>? onStep = null,
+        string? customHostOverride = null,
+        int? customPortOverride = null,
         CancellationToken ct = default)
     {
         if (stopActiveStream != null)
         {
-            onStep?.Invoke("正在切换会话至共享 ADB 复用通道…");
+            onStep?.Invoke("正在切换会话至通用 / 共享 ADB 复用通道…");
             await stopActiveStream().ConfigureAwait(false);
         }
 
-        _adb.PreferSharedAdb = true;
-        _adb.UseLibUsb = false;
-        _adb.ServerPort = AdbClient.DefaultAdbPort;
+        bool hasExplicitEndpoint = !string.IsNullOrWhiteSpace(customHostOverride) || customPortOverride.HasValue;
+        string targetHost = string.IsNullOrWhiteSpace(customHostOverride) ? "127.0.0.1" : customHostOverride.Trim();
+        int targetPort = customPortOverride is >= 1 and <= 65535 ? customPortOverride.Value : AdbClient.DefaultAdbPort;
 
-        onStep?.Invoke("正在探测本机已运行的其他项目 ADB 服务…");
+        _adb.PreferSharedAdb = !hasExplicitEndpoint || (AdbEndpointResolver.IsLoopbackHost(targetHost) && targetPort == AdbClient.DefaultAdbPort);
+        _adb.UseLibUsb = false;
+        _adb.ServerHost = targetHost;
+        _adb.ServerPort = targetPort;
+
+        onStep?.Invoke(hasExplicitEndpoint
+            ? $"正在接入通用 ADB 服务 ({targetHost}:{targetPort})…"
+            : "正在探测本机已运行的通用 / 其他项目 ADB 服务…");
         var ep = await _adb.RefreshEndpointAsync(ct).ConfigureAwait(false);
 
-        if (!ep.IsDaemonListening)
+        if (!ep.IsDaemonListening && AdbEndpointResolver.IsLoopbackHost(targetHost) && !hasExplicitEndpoint)
         {
-            onStep?.Invoke("未发现其他项目运行的 ADB，正在按标准端口 5037 启动共享守护进程…");
+            onStep?.Invoke("未发现外部已运行的 ADB 服务，正在按标准端口 5037 启动共享守护进程…");
             if (_adb is AdbClient concrete)
             {
                 _ = await concrete.StartDaemonDetachedAsync(ct).ConfigureAwait(false);
@@ -267,15 +287,23 @@ internal sealed class AdbDoctorService
             ep = await _adb.RefreshEndpointAsync(ct).ConfigureAwait(false);
         }
 
+        if (!ep.IsDaemonListening)
+        {
+            return (false, ep.Host, ep.Port, ep.IsExternalSharedDaemon,
+                $"未能连接到通用 ADB 服务 ({targetHost}:{targetPort})，请确认该服务已启动并监听 TCP 端口。");
+        }
+
         var snap = await _adb.ScanDevicesAsync(recoverOffline: true, ct).ConfigureAwait(false);
-        string sourceDesc = ep.IsExternalSharedDaemon
-            ? $"已无损接入其他项目的 ADB 服务 (127.0.0.1:{ep.Port} · PID {ep.DaemonPid}，未中断任何外部连接)"
-            : $"已就绪于标准共享端口 127.0.0.1:{ep.Port}（可供多项目共同复用）";
+        string sourceDesc = ep.IsCustomProxyDaemon
+            ? $"已通过纯协议直连接入通用 ADB 服务 ({ep.Host}:{ep.Port}，投屏/触控/消息已全链路适配)"
+            : ep.IsExternalSharedDaemon
+                ? $"已无损接入其他项目的 ADB 服务 ({ep.Host}:{ep.Port} · PID {ep.DaemonPid}，未中断任何外部连接)"
+                : $"已就绪于标准共享端口 {ep.Host}:{ep.Port}（可供多项目共同复用）";
         string devDesc = snap.Entries.Count > 0
             ? $"识别到 {snap.Entries.Count} 台设备：{string.Join("、", snap.Entries.Select(e => e.FormatSelectorText()))}"
-            : "暂未枚举到手机（请确认手机已插线并开启 USB 调试）。";
+            : "暂未枚举到手机（请确认手机已在通用 ADB 服务中上线）。";
 
-        return (ep.IsDaemonListening, ep.Port, ep.IsExternalSharedDaemon, $"✓ {sourceDesc} · {devDesc}");
+        return (true, ep.Host, ep.Port, ep.IsExternalSharedDaemon, $"✓ {sourceDesc} · {devDesc}");
     }
 
     public async Task<(bool Success, int EffectivePort, bool EffectiveUseLibUsb, string Message)> ResetAndRepairAdbAsync(
@@ -294,6 +322,7 @@ internal sealed class AdbDoctorService
 
         int desiredPort = targetPortOverride ?? _adb.ServerPort;
         bool desiredLibUsb = targetUseLibUsbOverride ?? _adb.UseLibUsb;
+        _adb.ServerHost = "127.0.0.1";
 
         // 1. Gracefully ask existing ADB server on both current & desired port to shut down
         onStep?.Invoke("正在关闭旧的 ADB 守护进程…");
@@ -522,13 +551,26 @@ internal sealed class AdbDoctorService
             }
         }
 
+        if (endpoint.IsCustomProxyDaemon)
+        {
+            string procLabel = !string.IsNullOrWhiteSpace(endpoint.DaemonExecutablePath)
+                ? Path.GetFileName(endpoint.DaemonExecutablePath)
+                : (endpoint.DaemonPid.HasValue ? $"PID {endpoint.DaemonPid}" : "远程/双栈服务");
+            return (new AdbDiagnosticItem(
+                "通用 ADB 服务纯协议直连复用",
+                AdbCheckSeverity.Healthy,
+                $"已接入自定义通用 ADB 服务 ({endpoint.Host}:{configuredPort} · {procLabel})",
+                "投屏音画、F8 触控、文件传输与消息同步均已切换为纯 Smart-Socket + 进程内端口转发桥直连，不执行服务进程、不触发版本冲突重启。"),
+                HasExternalConflict: false);
+        }
+
         if (endpoint.IsExternalSharedDaemon)
         {
             return (new AdbDiagnosticItem(
                 "ADB 多项目管道复用分流",
                 AdbCheckSeverity.Healthy,
-                $"已接入本机既有 ADB 服务 (127.0.0.1:{configuredPort} · PID {endpoint.DaemonPid} · 协议 v{endpoint.ProtocolVersion})",
-                $"一个 ADB 服务同时承载其他项目与本模拟器分流（复用客户端：{Path.GetFileName(endpoint.ClientExecutablePath)}）；互不抢占 WinUSB 句柄，不中断外部项目。"),
+                $"已接入本机既有 ADB 服务 ({endpoint.Host}:{configuredPort} · PID {endpoint.DaemonPid} · 协议 v{endpoint.ProtocolVersion})",
+                "一个 ADB 服务同时承载其他项目与本模拟器分流（纯 Smart-Socket + 进程内端口转发桥），互不抢占 WinUSB 句柄，不中断外部项目。"),
                 HasExternalConflict: false);
         }
 

@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net.Sockets;
+using System.Text;
 using PhoneNotify.Domain;
 using PhoneNotify.Domain.Parsers;
 using PhoneNotify.Infrastructure.Adb;
@@ -11,24 +13,37 @@ internal sealed class PhoneRecordingSession : IAsyncDisposable
     private readonly IAdbClient _adb;
     private readonly string _serial;
     private readonly string _remotePath;
-    private readonly Process _process;
+    private readonly Process? _process;
+    private readonly TcpClient? _shellSocket;
+    private readonly StreamReader _stdoutReader;
     private readonly Task<string> _stderrTask;
     private readonly Task<int> _pidTask;
     private readonly SemaphoreSlim _processGate = new(1, 1);
     private bool _processDisposed;
+    private volatile bool _socketExited;
 
     public string LocalPath { get; }
     public bool Saved { get; private set; }
     public Task Completion { get; }
 
-    private PhoneRecordingSession(IAdbClient adb, string serial, string remotePath, string localPath, Process process)
+    private PhoneRecordingSession(
+        IAdbClient adb,
+        string serial,
+        string remotePath,
+        string localPath,
+        Process? process,
+        TcpClient? shellSocket,
+        StreamReader stdoutReader,
+        Task<string> stderrTask)
     {
         _adb = adb;
         _serial = serial;
         _remotePath = remotePath;
         LocalPath = localPath;
         _process = process;
-        _stderrTask = process.StandardError.ReadToEndAsync();
+        _shellSocket = shellSocket;
+        _stdoutReader = stdoutReader;
+        _stderrTask = stderrTask;
         _pidTask = ReadPidAsync();
         Completion = CompleteAsync();
     }
@@ -38,11 +53,24 @@ internal sealed class PhoneRecordingSession : IAsyncDisposable
         string remote = $"/sdcard/Download/PhoneNotify/record-{Guid.NewGuid():N}.mp4";
         await adb.ShellAsync(serial, "mkdir -p /sdcard/Download/PhoneNotify", ct).ConfigureAwait(false);
         string local = paths.NewCaptureFile(".mp4");
-        var process = adb.StartProcess(
-            "-s", serial, "shell",
-            "echo $$; exec screenrecord --time-limit 180 " + AndroidPathRules.QuoteShell(remote));
+        string recordCmd = "echo $$; exec screenrecord --time-limit 180 " + AndroidPathRules.QuoteShell(remote);
 
-        return new PhoneRecordingSession(adb, serial, remote, local, process);
+        if (adb is AdbClient realAdb)
+        {
+            var ep = await realAdb.EnsureDaemonOrProxyReadyAsync(ct).ConfigureAwait(false);
+            var socket = await AdbSmartSocketClient.OpenDeviceServiceStreamAsync(
+                ep.Host,
+                ep.Port,
+                serial,
+                "shell:" + recordCmd,
+                ct,
+                TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            var reader = new StreamReader(socket.GetStream(), Encoding.UTF8, false, 2048, leaveOpen: true);
+            return new PhoneRecordingSession(adb, serial, remote, local, null, socket, reader, Task.FromResult(""));
+        }
+
+        var process = adb.StartProcess("-s", serial, "shell", recordCmd);
+        return new PhoneRecordingSession(adb, serial, remote, local, process, null, process.StandardOutput, process.StandardError.ReadToEndAsync());
     }
 
     public async Task StopAsync()
@@ -54,7 +82,7 @@ internal sealed class PhoneRecordingSession : IAsyncDisposable
             await _processGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                stillRunning = !_processDisposed && !_process.HasExited;
+                stillRunning = !_processDisposed && (_process != null ? !_process.HasExited : !_socketExited);
             }
             finally
             {
@@ -73,14 +101,12 @@ internal sealed class PhoneRecordingSession : IAsyncDisposable
 
     private async Task<int> ReadPidAsync()
     {
-        string? line = await _process.StandardOutput.ReadLineAsync().ConfigureAwait(false);
+        string? line = await _stdoutReader.ReadLineAsync().ConfigureAwait(false);
         if (!int.TryParse(line?.Trim(), out int pid) || pid <= 1)
         {
             throw new IOException("无法获取录屏进程 ID");
         }
 
-        // Drain any remaining stdout asynchronously to avoid pipe blocking.
-        _ = _process.StandardOutput.ReadToEndAsync();
         return pid;
     }
 
@@ -88,9 +114,23 @@ internal sealed class PhoneRecordingSession : IAsyncDisposable
     {
         try
         {
-            await _process.WaitForExitAsync().ConfigureAwait(false);
-            int exitCode = _process.ExitCode;
-            string errorText = (await _stderrTask.ConfigureAwait(false)).Trim();
+            _ = await _pidTask.ConfigureAwait(false);
+            string remainingOut = await _stdoutReader.ReadToEndAsync().ConfigureAwait(false);
+            _socketExited = true;
+
+            int exitCode = 0;
+            string errorText = "";
+            if (_process != null)
+            {
+                await _process.WaitForExitAsync().ConfigureAwait(false);
+                exitCode = _process.ExitCode;
+                errorText = (await _stderrTask.ConfigureAwait(false)).Trim();
+            }
+            else if (!string.IsNullOrWhiteSpace(remainingOut) &&
+                     remainingOut.Contains("ERROR", StringComparison.OrdinalIgnoreCase))
+            {
+                errorText = remainingOut.Trim();
+            }
 
             if (exitCode != 0 && exitCode != 130)
             {
@@ -129,7 +169,10 @@ internal sealed class PhoneRecordingSession : IAsyncDisposable
             if (!_processDisposed)
             {
                 _processDisposed = true;
-                _process.Dispose();
+                _socketExited = true;
+                try { _stdoutReader.Dispose(); } catch { }
+                try { _shellSocket?.Dispose(); } catch { }
+                try { _process?.Dispose(); } catch { }
             }
         }
         finally

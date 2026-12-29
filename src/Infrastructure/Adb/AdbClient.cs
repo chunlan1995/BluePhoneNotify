@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net.NetworkInformation;
 using System.Text;
 using PhoneNotify.Domain.Parsers;
@@ -16,6 +17,7 @@ internal sealed class AdbClient : IAdbClient
     private long _lastOfflineReconnectTicks;
     private long _lastWinUsbDaemonHealTicks;
     private long _lastEndpointProbeTicks;
+    private volatile string _serverHost = "127.0.0.1";
     private volatile int _serverPort = DefaultAdbPort;
     private volatile bool _useLibUsb;
     private volatile bool _preferSharedAdb = true;
@@ -26,10 +28,16 @@ internal sealed class AdbClient : IAdbClient
     public string ExecutablePath => _matchedClientExePath ?? _resolveExecutable();
     public ActiveAdbEndpoint? CurrentEndpoint => _currentEndpoint;
 
+    public string ServerHost
+    {
+        get => _serverHost;
+        set => _serverHost = string.IsNullOrWhiteSpace(value) ? "127.0.0.1" : value.Trim();
+    }
+
     public int ServerPort
     {
         get => _serverPort;
-        set => _serverPort = value is >= 1024 and <= 65535 ? value : DefaultAdbPort;
+        set => _serverPort = value is >= 1 and <= 65535 ? value : DefaultAdbPort;
     }
 
     public bool UseLibUsb
@@ -70,8 +78,9 @@ internal sealed class AdbClient : IAdbClient
             {
                 try
                 {
-                    await ExecuteCoreAsync(["reconnect", "offline"], ct, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-                    await Task.Delay(450, ct).ConfigureAwait(false);
+                    _ = await AdbSmartSocketClient.TryQueryHostAsync(_serverHost, _serverPort, "host:reconnect-offline", 2500, ct)
+                        .ConfigureAwait(false);
+                    await Task.Delay(350, ct).ConfigureAwait(false);
                     output = await QueryDevicesOutputWithDaemonRetryAsync(ct).ConfigureAwait(false);
                     snapshot = AdbDeviceListParser.Parse(output);
                 }
@@ -99,7 +108,7 @@ internal sealed class AdbClient : IAdbClient
     public async Task<AdbDevicesResult> ListUsbDevicesAsync(CancellationToken ct = default)
     {
         var snapshot = await ScanDevicesAsync(recoverOffline: false, ct).ConfigureAwait(false);
-        return new AdbDevicesResult(snapshot.AuthorizedUsbSerials, snapshot.HasUnauthorized);
+        return new AdbDevicesResult(snapshot.AuthorizedPhoneSerials, snapshot.HasUnauthorized);
     }
 
     public Task<string> GetSingleUsbDeviceAsync(CancellationToken ct = default) =>
@@ -109,38 +118,63 @@ internal sealed class AdbClient : IAdbClient
     {
         var ep = await AdbEndpointResolver.DiscoverOrSelectEndpointAsync(
             BundledExecutablePath,
+            _serverHost,
             _serverPort,
             _preferSharedAdb,
             ct).ConfigureAwait(false);
 
         _currentEndpoint = ep;
+        _serverHost = ep.Host;
         _serverPort = ep.Port;
         _matchedClientExePath = ep.ClientExecutablePath;
         Interlocked.Exchange(ref _lastEndpointProbeTicks, Environment.TickCount64);
         return ep;
     }
 
-    private async Task<string> QueryDevicesOutputWithDaemonRetryAsync(CancellationToken ct)
+    internal async Task<ActiveAdbEndpoint> EnsureDaemonOrProxyReadyAsync(CancellationToken ct = default)
     {
-        // 1. Discover & attach to any already-running ADB server on the host PC (e.g. Unity / Android Studio / other project)
-        //    so we multiplex over ONE shared ADB server instead of spawning a competing daemon or killing theirs!
-        ActiveAdbEndpoint? ep = _currentEndpoint;
+        var ep = _currentEndpoint;
         long nowTicks = Environment.TickCount64;
-        if (ep == null || !IsLocalPortListening(_serverPort) || nowTicks - Interlocked.Read(ref _lastEndpointProbeTicks) >= 3000)
+        bool needsRefresh = ep == null ||
+                            !ep.IsDaemonListening ||
+                            (AdbEndpointResolver.IsLoopbackHost(ep.Host) && !IsLocalPortListening(ep.Port)) ||
+                            nowTicks - Interlocked.Read(ref _lastEndpointProbeTicks) >= 3000;
+
+        if (needsRefresh)
         {
             ep = await RefreshEndpointAsync(ct).ConfigureAwait(false);
         }
 
+        if (!ep!.IsDaemonListening && AdbEndpointResolver.IsLoopbackHost(_serverHost))
+        {
+            var startAttempt = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
+            if (!startAttempt.Success && _serverPort == DefaultAdbPort && !IsLocalPortListening(DefaultAdbPort))
+            {
+                _serverPort = FallbackIsolatedPort;
+                _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
+            }
+
+            ep = await RefreshEndpointAsync(ct).ConfigureAwait(false);
+        }
+
+        return ep;
+    }
+
+    private async Task<string> QueryDevicesOutputWithDaemonRetryAsync(CancellationToken ct)
+    {
+        var ep = await EnsureDaemonOrProxyReadyAsync(ct).ConfigureAwait(false);
+        long nowTicks = Environment.TickCount64;
+
         if (ep.IsDaemonListening)
         {
-            // Fast, zero-process, version-agnostic multiplex query directly over 127.0.0.1:<Port> TCP smart-socket!
-            var (ok, socketPayload) = await AdbEndpointResolver.TryQuerySmartSocketAsync(ep.Port, "host:devices-l", 1800, ct).ConfigureAwait(false);
+            var (ok, socketPayload) = await AdbSmartSocketClient.TryQueryDevicesListAsync(ep.Host, ep.Port, 2000, ct).ConfigureAwait(false);
             if (ok)
             {
                 var socketParsed = AdbDeviceListParser.Parse(socketPayload);
-                // NEVER auto-kill an external project's shared ADB daemon!
-                // Only self-heal if it is OUR OWN bundled daemon and Windows SetupAPI sees a WinUSB phone while entries == 0.
+
+                // NEVER auto-kill an external project's shared ADB daemon or user's Universal ADB Proxy Service!
                 if (!ep.IsExternalSharedDaemon &&
+                    !ep.IsCustomProxyDaemon &&
                     socketParsed.Entries.Count == 0 &&
                     !_useLibUsb &&
                     WindowsUsbProbe.CountPresentAdbInterfaces() > 0)
@@ -150,11 +184,12 @@ internal sealed class AdbClient : IAdbClient
                     {
                         try
                         {
-                            await ExecuteCoreAsync(["kill-server"], ct, TimeSpan.FromSeconds(4)).ConfigureAwait(false);
+                            _ = await AdbSmartSocketClient.TryQueryHostAsync(_serverHost, _serverPort, "host:kill", 2000, ct).ConfigureAwait(false);
                             await Task.Delay(250, ct).ConfigureAwait(false);
                             _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
                             await Task.Delay(450, ct).ConfigureAwait(false);
-                            var (_, healedPayload) = await AdbEndpointResolver.TryQuerySmartSocketAsync(_serverPort, "host:devices-l", 1800, ct).ConfigureAwait(false);
+                            var (_, healedPayload) = await AdbSmartSocketClient.TryQueryDevicesListAsync(_serverHost, _serverPort, 2000, ct)
+                                .ConfigureAwait(false);
                             return healedPayload;
                         }
                         catch (Exception) when (!ct.IsCancellationRequested)
@@ -167,31 +202,9 @@ internal sealed class AdbClient : IAdbClient
             }
         }
 
-        // 2. No live ADB daemon found anywhere on the PC -> start our bundled daemon pipe-free on standard port 5037
-        //    so other projects opened later can also share this single ADB server!
-        var startAttempt = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
-        if (!startAttempt.Success && _serverPort == DefaultAdbPort && !IsLocalPortListening(DefaultAdbPort))
+        if (!AdbEndpointResolver.IsLoopbackHost(_serverHost))
         {
-            _serverPort = FallbackIsolatedPort;
-            _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
-        }
-
-        _ = await RefreshEndpointAsync(ct).ConfigureAwait(false);
-
-        var (sockOk2, sockPayload2) = await AdbEndpointResolver.TryQuerySmartSocketAsync(_serverPort, "host:devices-l", 1800, ct).ConfigureAwait(false);
-        if (sockOk2)
-        {
-            if (AdbDeviceListParser.Parse(sockPayload2).Entries.Count == 0)
-            {
-                await Task.Delay(400, ct).ConfigureAwait(false);
-                var (sockOk3, sockPayload3) = await AdbEndpointResolver.TryQuerySmartSocketAsync(_serverPort, "host:devices-l", 1800, ct).ConfigureAwait(false);
-                if (sockOk3)
-                {
-                    return sockPayload3;
-                }
-            }
-
-            return sockPayload2;
+            throw new IOException($"无法连接到通用 ADB 服务 ({_serverHost}:{_serverPort})，请检查服务是否已启动。");
         }
 
         var raw = await ExecuteCoreAsync(["devices", "-l"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
@@ -204,7 +217,11 @@ internal sealed class AdbClient : IAdbClient
     /// </summary>
     public async Task<(bool Success, int ExitCode)> StartDaemonDetachedAsync(CancellationToken ct = default)
     {
-        // When launching our own daemon because none is running, use our bundled adb.exe!
+        if (!AdbEndpointResolver.IsLoopbackHost(_serverHost))
+        {
+            return (false, 1);
+        }
+
         var info = new ProcessStartInfo(BundledExecutablePath)
         {
             UseShellExecute = false,
@@ -232,7 +249,6 @@ internal sealed class AdbClient : IAdbClient
             return (IsLocalPortListening(_serverPort), -1);
         }
 
-        // Wait briefly if daemon just bound its TCP listener
         for (int i = 0; i < 8 && !IsLocalPortListening(_serverPort); i++)
         {
             await Task.Delay(60, ct).ConfigureAwait(false);
@@ -266,8 +282,96 @@ internal sealed class AdbClient : IAdbClient
     public Task<string> RunAsync(IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan? timeout = null) =>
         RunCheckedAsync(args, ct, timeout);
 
-    public Task<string> RunForDeviceAsync(string serial, IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan? timeout = null)
+    public async Task<string> RunForDeviceAsync(string serial, IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan? timeout = null)
     {
+        if (args.Count == 0)
+        {
+            return "";
+        }
+
+        var ep = await EnsureDaemonOrProxyReadyAsync(ct).ConfigureAwait(false);
+        string host = ep.Host;
+        int port = ep.Port;
+        string sub = args[0].ToLowerInvariant();
+
+        switch (sub)
+        {
+            case "shell":
+            {
+                string cmd = string.Join(" ", args.Skip(1));
+                string output = await AdbSmartSocketClient.RunShellAsync(host, port, serial, cmd, ct, timeout).ConfigureAwait(false);
+                EnsureNoPermissionDenial(output);
+                return output;
+            }
+
+            case "push":
+            {
+                var paths = args.Skip(1).Where(a => !a.StartsWith('-')).ToArray();
+                if (paths.Length < 2)
+                {
+                    throw new IOException("ADB push 缺少源路径或目标路径。");
+                }
+
+                await AdbSmartSocketClient.SyncPushAsync(host, port, serial, paths[0], paths[1], unixMode: 420, ct).ConfigureAwait(false);
+                return "";
+            }
+
+            case "pull":
+            {
+                var paths = args.Skip(1).Where(a => !a.StartsWith('-')).ToArray();
+                if (paths.Length < 2)
+                {
+                    throw new IOException("ADB pull 缺少源路径或目标路径。");
+                }
+
+                await AdbSmartSocketClient.SyncPullAsync(host, port, serial, paths[0], paths[1], ct).ConfigureAwait(false);
+                return "";
+            }
+
+            case "install":
+            {
+                bool replace = args.Skip(1).Contains("-r", StringComparer.OrdinalIgnoreCase);
+                string? apkPath = args.Skip(1).LastOrDefault(a => !a.StartsWith('-'));
+                if (string.IsNullOrWhiteSpace(apkPath))
+                {
+                    throw new IOException("ADB install 缺少 APK 文件路径。");
+                }
+
+                string installOut = await AdbSmartSocketClient.InstallApkAsync(host, port, serial, apkPath, replace, ct).ConfigureAwait(false);
+                if (installOut.Contains("Failure [", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new IOException(installOut.Trim());
+                }
+
+                return installOut;
+            }
+
+            case "forward":
+            {
+                if (args.Contains("--remove", StringComparer.OrdinalIgnoreCase))
+                {
+                    string? rem = args.LastOrDefault(a => a.StartsWith("tcp:", StringComparison.OrdinalIgnoreCase));
+                    if (rem != null && int.TryParse(rem["tcp:".Length..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int remPort))
+                    {
+                        LocalAdbForwardBridge.Shared.StopForward(remPort);
+                    }
+
+                    return "";
+                }
+
+                bool noRebind = args.Contains("--no-rebind", StringComparer.OrdinalIgnoreCase);
+                var specs = args.Skip(1).Where(a => !a.StartsWith('-')).ToArray();
+                if (specs.Length >= 2 && specs[0].StartsWith("tcp:", StringComparison.OrdinalIgnoreCase))
+                {
+                    int reqPort = int.TryParse(specs[0]["tcp:".Length..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int p) ? p : 0;
+                    int bound = LocalAdbForwardBridge.Shared.StartOrReplaceForward(host, port, serial, reqPort, specs[1], noRebind);
+                    return reqPort == 0 ? bound.ToString(CultureInfo.InvariantCulture) : "";
+                }
+
+                break;
+            }
+        }
+
         var fullArgs = new string[args.Count + 2];
         fullArgs[0] = "-s";
         fullArgs[1] = serial;
@@ -276,11 +380,16 @@ internal sealed class AdbClient : IAdbClient
             fullArgs[i + 2] = args[i];
         }
 
-        return RunCheckedAsync(fullArgs, ct, timeout);
+        return await RunCheckedAsync(fullArgs, ct, timeout).ConfigureAwait(false);
     }
 
-    public Task<string> ShellAsync(string serial, string command, CancellationToken ct = default, TimeSpan? timeout = null) =>
-        RunForDeviceAsync(serial, ["shell", command], ct, timeout);
+    public async Task<string> ShellAsync(string serial, string command, CancellationToken ct = default, TimeSpan? timeout = null)
+    {
+        var ep = await EnsureDaemonOrProxyReadyAsync(ct).ConfigureAwait(false);
+        string output = await AdbSmartSocketClient.RunShellAsync(ep.Host, ep.Port, serial, command, ct, timeout).ConfigureAwait(false);
+        EnsureNoPermissionDenial(output);
+        return output;
+    }
 
     public async Task<AdbRawResult> RunRawForDeviceAsync(
         string serial,
@@ -288,15 +397,15 @@ internal sealed class AdbClient : IAdbClient
         CancellationToken ct = default,
         TimeSpan? timeout = null)
     {
-        var fullArgs = new string[args.Count + 2];
-        fullArgs[0] = "-s";
-        fullArgs[1] = serial;
-        for (int i = 0; i < args.Count; i++)
+        try
         {
-            fullArgs[i + 2] = args[i];
+            string output = await RunForDeviceAsync(serial, args, ct, timeout).ConfigureAwait(false);
+            return new AdbRawResult(0, output, "");
         }
-
-        return await ExecuteCoreAsync(fullArgs, ct, timeout).ConfigureAwait(false);
+        catch (Exception ex) when (ex is IOException or FileNotFoundException)
+        {
+            return new AdbRawResult(1, "", ex.Message);
+        }
     }
 
     public async Task ExecOutToStreamAsync(
@@ -306,32 +415,9 @@ internal sealed class AdbClient : IAdbClient
         CancellationToken ct = default,
         TimeSpan? timeout = null)
     {
-        var info = CreateStartInfo(["-s", serial, "exec-out", .. commandArgs]);
-        using var process = Process.Start(info) ?? throw new IOException("无法启动 ADB 进程。");
-        var stderrTask = process.StandardError.ReadToEndAsync();
-
-        using var linked = CreateTimeoutCts(ct, timeout ?? TimeSpan.FromSeconds(30));
-        try
-        {
-            await process.StandardOutput.BaseStream.CopyToAsync(destination, linked.Token).ConfigureAwait(false);
-            await process.WaitForExitAsync(linked.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            await KillSafelyAsync(process).ConfigureAwait(false);
-            if (!ct.IsCancellationRequested)
-            {
-                throw new IOException("ADB 读取画面超时，正在重试。");
-            }
-
-            throw;
-        }
-
-        string error = await stderrTask.ConfigureAwait(false);
-        if (process.ExitCode != 0)
-        {
-            throw new IOException(string.IsNullOrWhiteSpace(error) ? "ADB 执行失败。" : error.Trim());
-        }
+        var ep = await EnsureDaemonOrProxyReadyAsync(ct).ConfigureAwait(false);
+        await AdbSmartSocketClient.ExecOutToStreamAsync(ep.Host, ep.Port, serial, commandArgs, destination, ct, timeout)
+            .ConfigureAwait(false);
     }
 
     public Process StartProcess(params string[] args)
@@ -340,13 +426,20 @@ internal sealed class AdbClient : IAdbClient
         return Process.Start(info) ?? throw new IOException("无法启动 ADB 进程。");
     }
 
+    private static void EnsureNoPermissionDenial(string output)
+    {
+        if (output.Contains("SecurityException", StringComparison.Ordinal) ||
+            output.Contains("Permission Denial", StringComparison.Ordinal) ||
+            output.Contains("Permission denied", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new IOException(output.Trim());
+        }
+    }
+
     private async Task<string> RunCheckedAsync(IReadOnlyList<string> args, CancellationToken ct, TimeSpan? timeout)
     {
         var raw = await ExecuteCoreAsync(args, ct, timeout).ConfigureAwait(false);
-        if (raw.ExitCode != 0 ||
-            raw.StandardOutput.Contains("SecurityException", StringComparison.Ordinal) ||
-            raw.StandardOutput.Contains("Permission Denial", StringComparison.Ordinal) ||
-            raw.StandardOutput.Contains("Permission denied", StringComparison.OrdinalIgnoreCase))
+        if (raw.ExitCode != 0)
         {
             string detail = !string.IsNullOrWhiteSpace(raw.StandardError)
                 ? raw.StandardError.Trim()
@@ -356,14 +449,20 @@ internal sealed class AdbClient : IAdbClient
             throw new IOException(detail);
         }
 
+        EnsureNoPermissionDenial(raw.StandardOutput);
         return raw.StandardOutput;
     }
 
     private async Task<AdbRawResult> ExecuteCoreAsync(IReadOnlyList<string> args, CancellationToken ct, TimeSpan? timeout)
     {
-        // Route explicit "start-server" through pipe-free detached launcher so fork-server never inherits pipe handles!
         if (args.Count == 1 && string.Equals(args[0], "start-server", StringComparison.OrdinalIgnoreCase))
         {
+            if (!AdbEndpointResolver.IsLoopbackHost(_serverHost))
+            {
+                var epRemote = await RefreshEndpointAsync(ct).ConfigureAwait(false);
+                return new AdbRawResult(epRemote.IsDaemonListening ? 0 : 1, "", epRemote.IsDaemonListening ? "" : $"无法连接远程 ADB 服务 {_serverHost}:{_serverPort}");
+            }
+
             var started = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
             return new AdbRawResult(
                 started.Success ? 0 : (started.ExitCode != 0 ? started.ExitCode : 1),
@@ -371,22 +470,46 @@ internal sealed class AdbClient : IAdbClient
                 started.Success ? "" : $"cannot bind or start daemon on tcp:{_serverPort}");
         }
 
-        // Also pre-start or attach to existing shared daemon before ANY daemon-backed command (devices/shell/push/forward)
-        // when current port is not listening yet, so client commands NEVER auto-fork a competing daemon with inherited pipes!
-        if (args.Count > 0 &&
-            !string.Equals(args[0], "kill-server", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(args[0], "version", StringComparison.OrdinalIgnoreCase) &&
-            !IsLocalPortListening(_serverPort))
+        if (args.Count == 1 && string.Equals(args[0], "kill-server", StringComparison.OrdinalIgnoreCase))
         {
-            var discovered = await RefreshEndpointAsync(ct).ConfigureAwait(false);
-            if (!discovered.IsDaemonListening)
+            // Never kill an external non-adb Universal ADB Proxy Service!
+            if (_currentEndpoint?.IsCustomProxyDaemon == true)
             {
-                _ = await StartDaemonDetachedAsync(ct).ConfigureAwait(false);
-                _ = await RefreshEndpointAsync(ct).ConfigureAwait(false);
+                return new AdbRawResult(0, "", "");
             }
         }
 
-        var info = CreateStartInfo(args);
+        if (args.Count >= 1 && string.Equals(args[0], "devices", StringComparison.OrdinalIgnoreCase))
+        {
+            var ep = await EnsureDaemonOrProxyReadyAsync(ct).ConfigureAwait(false);
+            if (ep.IsDaemonListening)
+            {
+                var (ok, payload) = await AdbSmartSocketClient.TryQueryDevicesListAsync(ep.Host, ep.Port, 2000, ct).ConfigureAwait(false);
+                if (ok)
+                {
+                    return new AdbRawResult(0, "List of devices attached\n" + payload + "\n", "");
+                }
+            }
+        }
+
+        if (args.Count >= 1 && string.Equals(args[0], "reconnect", StringComparison.OrdinalIgnoreCase))
+        {
+            string svc = args.Count >= 2 && string.Equals(args[1], "offline", StringComparison.OrdinalIgnoreCase)
+                ? "host:reconnect-offline"
+                : "host:reconnect-offline";
+            var (ok, payload) = await AdbSmartSocketClient.TryQueryHostAsync(_serverHost, _serverPort, svc, 2500, ct).ConfigureAwait(false);
+            return new AdbRawResult(ok ? 0 : 1, payload, "");
+        }
+
+        bool isVersionProbe = args.Count == 1 && string.Equals(args[0], "version", StringComparison.OrdinalIgnoreCase);
+        if (!isVersionProbe &&
+            args.Count > 0 &&
+            !string.Equals(args[0], "kill-server", StringComparison.OrdinalIgnoreCase))
+        {
+            _ = await EnsureDaemonOrProxyReadyAsync(ct).ConfigureAwait(false);
+        }
+
+        var info = CreateStartInfo(args, forceBundledBinary: isVersionProbe);
         using var process = Process.Start(info) ?? throw new IOException("无法启动 ADB 进程。");
 
         var stdoutBuilder = new StringBuilder();
@@ -401,7 +524,6 @@ internal sealed class AdbClient : IAdbClient
         }
         catch (OperationCanceledException)
         {
-            // Kill ONLY the timed-out client process, NEVER entireProcessTree (which would kill a forked adb daemon!)
             await KillSafelyAsync(process, entireTree: false).ConfigureAwait(false);
             if (!ct.IsCancellationRequested)
             {
@@ -411,7 +533,6 @@ internal sealed class AdbClient : IAdbClient
             throw;
         }
 
-        // Bound post-exit pipe drain to 250ms so an inherited child daemon handle can NEVER hang the caller!
         _ = await Task.WhenAny(Task.WhenAll(stdoutTask, stderrTask), Task.Delay(250)).ConfigureAwait(false);
 
         string stdout;
@@ -448,15 +569,32 @@ internal sealed class AdbClient : IAdbClient
     private void ApplyCleanAdbEnvironment(ProcessStartInfo info)
     {
         info.Environment["ADB_LIBUSB"] = _useLibUsb ? "1" : "0";
-        info.Environment["ANDROID_ADB_SERVER_PORT"] = _serverPort.ToString();
+        info.Environment["ANDROID_ADB_SERVER_PORT"] = _serverPort.ToString(CultureInfo.InvariantCulture);
+        if (!AdbEndpointResolver.IsLoopbackHost(_serverHost))
+        {
+            info.Environment["ANDROID_ADB_SERVER_ADDRESS"] = _serverHost;
+        }
+        else
+        {
+            info.Environment.Remove("ANDROID_ADB_SERVER_ADDRESS");
+        }
+
         info.Environment.Remove("ADB_SERVER_SOCKET");
-        info.Environment.Remove("ANDROID_ADB_SERVER_ADDRESS");
         info.Environment.Remove("ANDROID_SERIAL");
     }
 
-    private ProcessStartInfo CreateStartInfo(IReadOnlyList<string> args)
+    private ProcessStartInfo CreateStartInfo(IReadOnlyList<string> args, bool forceBundledBinary = false)
     {
-        var info = new ProcessStartInfo(ExecutablePath)
+        bool useSelfShim = !forceBundledBinary &&
+                           (_currentEndpoint?.IsCustomProxyDaemon == true || !AdbEndpointResolver.IsLoopbackHost(_serverHost)) &&
+                           !string.IsNullOrWhiteSpace(Environment.ProcessPath) &&
+                           File.Exists(Environment.ProcessPath);
+
+        string binary = forceBundledBinary
+            ? BundledExecutablePath
+            : (useSelfShim ? Environment.ProcessPath! : ExecutablePath);
+
+        var info = new ProcessStartInfo(binary)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -467,6 +605,14 @@ internal sealed class AdbClient : IAdbClient
         };
 
         ApplyCleanAdbEnvironment(info);
+
+        if (useSelfShim)
+        {
+            info.Environment[AdbCliShim.ShimEnableEnv] = "1";
+            info.Environment[AdbCliShim.ShimHostEnv] = _serverHost;
+            info.Environment[AdbCliShim.ShimPortEnv] = _serverPort.ToString(CultureInfo.InvariantCulture);
+            info.Environment[AdbCliShim.ShimBridgePortEnv] = LocalAdbForwardBridge.Shared.EnsureControlServerStarted().ToString(CultureInfo.InvariantCulture);
+        }
 
         foreach (string arg in args)
         {

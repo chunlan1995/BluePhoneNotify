@@ -127,6 +127,7 @@ internal sealed class AdbDevicesSnapshot
 {
     public IReadOnlyList<AdbDeviceEntry> Entries { get; }
     public IReadOnlyList<string> AuthorizedUsbSerials { get; }
+    public IReadOnlyList<string> AuthorizedPhoneSerials { get; }
     public bool HasUnauthorized { get; }
     public bool HasOffline { get; }
 
@@ -142,6 +143,16 @@ internal sealed class AdbDevicesSnapshot
             .Select(e => e.Serial)
             .Distinct(StringComparer.Ordinal)
             .ToArray();
+
+        // When USB serials exist, monitor only USB serials (avoiding duplicate polling of a phone's secondary mDNS entry);
+        // when connected via a Universal ADB Proxy / Wireless TCP serial with 0 direct USB entries, monitor ready Wireless/proxied phones!
+        AuthorizedPhoneSerials = AuthorizedUsbSerials.Count > 0
+            ? AuthorizedUsbSerials
+            : Entries
+                .Where(e => e.State == AdbDeviceState.Authorized && e.Transport == AdbTransportKind.Wireless)
+                .Select(e => e.Serial)
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
 
         HasUnauthorized = Entries.Any(e => e.State == AdbDeviceState.Unauthorized);
         HasOffline = Entries.Any(e => e.State == AdbDeviceState.Offline);
@@ -280,7 +291,7 @@ internal static partial class AdbDeviceListParser
                 _ => AdbDeviceState.Unknown
             };
 
-            var transport = ClassifyTransport(serial);
+            var transport = ClassifyTransport(serial, meta);
             string modelHint = ExtractModelHint(meta);
             string? friendly = null;
             friendlyNameCache?.TryGetValue(serial, out friendly);
@@ -291,13 +302,36 @@ internal static partial class AdbDeviceListParser
         return new AdbDevicesSnapshot(list);
     }
 
-    public static AdbTransportKind ClassifyTransport(string serial)
+    public static AdbTransportKind ClassifyTransport(string serial, string metadata = "")
     {
-        if (serial.StartsWith("emulator-", StringComparison.OrdinalIgnoreCase) ||
-            serial.StartsWith("127.0.0.1:", StringComparison.OrdinalIgnoreCase) ||
-            serial.StartsWith("localhost:", StringComparison.OrdinalIgnoreCase))
+        if (serial.StartsWith("emulator-", StringComparison.OrdinalIgnoreCase))
         {
             return AdbTransportKind.Emulator;
+        }
+
+        if (!string.IsNullOrWhiteSpace(metadata) &&
+            (metadata.Contains("mumu", StringComparison.OrdinalIgnoreCase) ||
+             metadata.Contains("sdk_gphone", StringComparison.OrdinalIgnoreCase) ||
+             metadata.Contains("vbox", StringComparison.OrdinalIgnoreCase) ||
+             metadata.Contains("nox", StringComparison.OrdinalIgnoreCase) ||
+             metadata.Contains("ldplayer", StringComparison.OrdinalIgnoreCase) ||
+             metadata.Contains("bluestacks", StringComparison.OrdinalIgnoreCase) ||
+             metadata.Contains("genymotion", StringComparison.OrdinalIgnoreCase)))
+        {
+            return AdbTransportKind.Emulator;
+        }
+
+        if (serial.StartsWith("127.0.0.1:", StringComparison.OrdinalIgnoreCase) ||
+            serial.StartsWith("localhost:", StringComparison.OrdinalIgnoreCase))
+        {
+            int colon = serial.LastIndexOf(':');
+            if (colon > 0 && int.TryParse(serial[(colon + 1)..], out int port) && IsKnownPcEmulatorPort(port))
+            {
+                return AdbTransportKind.Emulator;
+            }
+
+            // Other localhost:<port> / 127.0.0.1:<port> (e.g. 127.0.0.1:5555 or Universal ADB tunnel ports) are real/proxied phones!
+            return AdbTransportKind.Wireless;
         }
 
         // Android 11+ Wireless Debugging mDNS TLS entries look like: adb-<serial>-<rand>._adb-tls-connect._tcp
@@ -310,6 +344,13 @@ internal static partial class AdbDeviceListParser
 
         return AdbTransportKind.Usb;
     }
+
+    private static bool IsKnownPcEmulatorPort(int port) =>
+        port == 7555 ||                        // MuMu legacy
+        port is >= 16384 and <= 16480 ||       // MuMu 12
+        port is >= 21503 and <= 21550 ||       // MEmu
+        port == 58526 ||                       // WSA
+        port is >= 62001 and <= 62050;         // Nox
 
     private static string ExtractModelHint(string metadata)
     {

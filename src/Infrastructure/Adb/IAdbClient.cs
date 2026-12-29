@@ -10,6 +10,7 @@ internal sealed record AdbRawResult(int ExitCode, string StandardOutput, string 
 internal interface IAdbClient
 {
     string ExecutablePath { get; }
+    string ServerHost { get; set; }
     int ServerPort { get; set; }
     bool UseLibUsb { get; set; }
     bool PreferSharedAdb { get; set; }

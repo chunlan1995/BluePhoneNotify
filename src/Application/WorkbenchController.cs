@@ -121,6 +121,7 @@ internal sealed class WorkbenchController : IAsyncDisposable
 
         Settings = _previewMode ? new EmulatorSettings() : _settingsStore.Load();
         _adb.PreferSharedAdb = Settings.PreferSharedAdb;
+        _adb.ServerHost = Settings.AdbServerHost;
         _adb.ServerPort = Settings.AdbServerPort;
         _adb.UseLibUsb = Settings.AdbUseLibUsb;
         Profiles = _profileStore.ListProfiles();
@@ -137,6 +138,7 @@ internal sealed class WorkbenchController : IAsyncDisposable
         mutate(Settings);
         Settings.Normalize();
         _adb.PreferSharedAdb = Settings.PreferSharedAdb;
+        _adb.ServerHost = Settings.AdbServerHost;
         _adb.ServerPort = Settings.AdbServerPort;
         _adb.UseLibUsb = Settings.AdbUseLibUsb;
         if (persist && !_previewMode)
@@ -147,11 +149,16 @@ internal sealed class WorkbenchController : IAsyncDisposable
         SettingsChanged?.Invoke();
     }
 
-    public void ApplyAdbConfiguration(int port, bool useLibUsb, bool preferSharedAdb = true)
+    public void ApplyAdbConfiguration(int port, bool useLibUsb, bool preferSharedAdb = true, string? host = null)
     {
         UpdateSettings(s =>
         {
             s.PreferSharedAdb = preferSharedAdb;
+            if (!string.IsNullOrWhiteSpace(host))
+            {
+                s.AdbServerHost = host.Trim();
+            }
+
             s.AdbServerPort = port;
             s.AdbUseLibUsb = useLibUsb;
         });

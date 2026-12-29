@@ -60,6 +60,7 @@ internal sealed class FakeAdbClient : IAdbClient
 {
     public FakeScenarioState State { get; }
     public string ExecutablePath => "fake-adb.exe";
+    public string ServerHost { get; set; } = "127.0.0.1";
     public int ServerPort { get; set; } = 5037;
     public bool UseLibUsb { get; set; }
     public bool PreferSharedAdb { get; set; } = true;
@@ -111,7 +112,7 @@ internal sealed class FakeAdbClient : IAdbClient
     public async Task<AdbDevicesResult> ListUsbDevicesAsync(CancellationToken ct = default)
     {
         var snap = await ScanDevicesAsync(recoverOffline: false, ct);
-        return new AdbDevicesResult(snap.AuthorizedUsbSerials, snap.HasUnauthorized || State.HasUnauthorized);
+        return new AdbDevicesResult(snap.AuthorizedPhoneSerials, snap.HasUnauthorized || State.HasUnauthorized);
     }
 
     public Task<string> GetSingleUsbDeviceAsync(CancellationToken ct = default) =>

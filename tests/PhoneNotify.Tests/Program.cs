@@ -1,3 +1,4 @@
+using PhoneNotify.Infrastructure.Adb;
 using PhoneNotify.Tests;
 using PhoneNotify.Tests.Probes;
 using PhoneNotify.Tests.Suites;
@@ -7,6 +8,11 @@ internal static class TestProgram
     [STAThread]
     private static int Main(string[] args)
     {
+        if (Environment.GetEnvironmentVariable(AdbCliShim.ShimEnableEnv) == "1")
+        {
+            return AdbCliShim.Run(args);
+        }
+
         if (args.Length == 2 && args[0] == "--native-source")
         {
             return OptionalProbes.RunNativeSdlSource(args[1]);

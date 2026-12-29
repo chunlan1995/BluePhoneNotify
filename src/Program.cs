@@ -16,6 +16,12 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (Environment.GetEnvironmentVariable(AdbCliShim.ShimEnableEnv) == "1")
+        {
+            Environment.Exit(AdbCliShim.Run(args));
+            return;
+        }
+
         bool uiTest = args.Contains("--ui-test", StringComparer.OrdinalIgnoreCase);
 
         if (uiTest)
@@ -181,5 +187,6 @@ internal sealed class AppHost : IDisposable
         }
 
         try { MessageStore.Dispose(); } catch { }
+        try { LocalAdbForwardBridge.Shared.Dispose(); } catch { }
     }
 }

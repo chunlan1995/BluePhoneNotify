@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
@@ -573,6 +575,424 @@ internal static class DomainAndParserTests
                 daemonCts.Cancel();
                 mockAdbDaemon.Stop();
                 try { await daemonTask; } catch { }
+            }
+        });
+
+        runner.Add("UniversalAdbProxy/Full Smart-Socket stack, screencap sync fallback, ScrcpyControlChannel & AdbCliShim bridge", async () =>
+        {
+            using var dir = new TempTestDirectory("univ-proxy");
+            var virtualFs = new ConcurrentDictionary<string, byte[]>(StringComparer.Ordinal);
+            var receivedTouchPackets = new ConcurrentQueue<byte[]>();
+            var activeControlStreams = new ConcurrentQueue<NetworkStream>();
+            int activeControlConnections = 0;
+            int forwardTunnelConnections = 0;
+            bool hostKillReceived = false;
+
+            // Create a valid sample PNG in memory for virtual screencap
+            byte[] validPngBytes;
+            using (var bmp = new Bitmap(32, 64))
+            using (var g = Graphics.FromImage(bmp))
+            using (var pngMs = new MemoryStream())
+            {
+                g.Clear(Color.CornflowerBlue);
+                bmp.Save(pngMs, System.Drawing.Imaging.ImageFormat.Png);
+                validPngBytes = pngMs.ToArray();
+            }
+
+            // Start a strict Mock Universal ADB Proxy Server:
+            // - Reports older protocol version 0x0028 (40 != 41)
+            // - Rejects 'host:devices-l', 'host:tport:serial:', 'exec:', 'reverse:', and 'host-serial:...:forward:' with FAIL!
+            // - Exposes phone as '127.0.0.1:5555\tdevice\n' via 'host:devices'
+            // - Only supports classic 'host:transport:127.0.0.1:5555' + 'shell:', 'sync:' (SEND/RECV), and 'localabstract:'!
+            using var proxyListener = new TcpListener(IPAddress.Loopback, 0);
+            proxyListener.Start();
+            int proxyPort = ((IPEndPoint)proxyListener.LocalEndpoint).Port;
+            using var proxyCts = new CancellationTokenSource();
+
+            static async Task<string> ReadSmartPacketAsync(NetworkStream s, CancellationToken token)
+            {
+                byte[] lenBuf = new byte[4];
+                await s.ReadExactlyAsync(lenBuf, token);
+                int len = Convert.ToInt32(Encoding.ASCII.GetString(lenBuf), 16);
+                if (len == 0) return "";
+                byte[] body = new byte[len];
+                await s.ReadExactlyAsync(body, token);
+                return Encoding.UTF8.GetString(body);
+            }
+
+            static async Task WriteOkayPayloadAsync(NetworkStream s, string payload, CancellationToken token)
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(payload);
+                byte[] hdr = Encoding.ASCII.GetBytes("OKAY" + bytes.Length.ToString("x4"));
+                await s.WriteAsync(hdr, token);
+                if (bytes.Length > 0) await s.WriteAsync(bytes, token);
+            }
+
+            static async Task WriteFailAsync(NetworkStream s, string reason, CancellationToken token)
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(reason);
+                byte[] hdr = Encoding.ASCII.GetBytes("FAIL" + bytes.Length.ToString("x4"));
+                await s.WriteAsync(hdr, token);
+                await s.WriteAsync(bytes, token);
+            }
+
+            var proxyLoop = Task.Run(async () =>
+            {
+                while (!proxyCts.IsCancellationRequested)
+                {
+                    TcpClient client;
+                    try { client = await proxyListener.AcceptTcpClientAsync(proxyCts.Token); }
+                    catch { break; }
+
+                    _ = Task.Run(async () =>
+                    {
+                        using (client)
+                        {
+                            try
+                            {
+                                var s = client.GetStream();
+                                string cmd = await ReadSmartPacketAsync(s, proxyCts.Token);
+                                if (cmd == "host:kill")
+                                {
+                                    hostKillReceived = true;
+                                    await WriteFailAsync(s, "kill forbidden", proxyCts.Token);
+                                    return;
+                                }
+
+                                if (cmd == "host:version")
+                                {
+                                    await WriteOkayPayloadAsync(s, "0028", proxyCts.Token);
+                                    return;
+                                }
+
+                                if (cmd == "host:devices")
+                                {
+                                    await WriteOkayPayloadAsync(s, "127.0.0.1:5555\tdevice\n", proxyCts.Token);
+                                    return;
+                                }
+
+                                if (cmd != "host:transport:127.0.0.1:5555")
+                                {
+                                    // Deliberately reject host:devices-l, host:tport:serial:, host-serial:...:forward:, etc.!
+                                    await WriteFailAsync(s, "unsupported host command: " + cmd, proxyCts.Token);
+                                    return;
+                                }
+
+                                await s.WriteAsync(Encoding.ASCII.GetBytes("OKAY"), proxyCts.Token);
+                                string devSvc = await ReadSmartPacketAsync(s, proxyCts.Token);
+
+                                if (devSvc.StartsWith("exec:", StringComparison.Ordinal) ||
+                                    devSvc.StartsWith("reverse:", StringComparison.Ordinal))
+                                {
+                                    await WriteFailAsync(s, "exec/reverse unsupported by custom proxy", proxyCts.Token);
+                                    return;
+                                }
+
+                                if (devSvc.StartsWith("shell:", StringComparison.Ordinal))
+                                {
+                                    await s.WriteAsync(Encoding.ASCII.GetBytes("OKAY"), proxyCts.Token);
+                                    string sh = devSvc["shell:".Length..];
+                                    if (sh == "wm size")
+                                    {
+                                        await s.WriteAsync(Encoding.UTF8.GetBytes("Physical size: 1200x2608\n"), proxyCts.Token);
+                                    }
+                                    else if (sh.StartsWith("screencap -p ", StringComparison.Ordinal))
+                                    {
+                                        string target = sh["screencap -p ".Length..].Trim();
+                                        virtualFs[target] = validPngBytes;
+                                    }
+                                    else if (sh.StartsWith("rm -f ", StringComparison.Ordinal))
+                                    {
+                                        string target = sh["rm -f ".Length..].Trim().Trim('\'');
+                                        virtualFs.TryRemove(target, out _);
+                                    }
+                                    else if (sh.StartsWith("pm install ", StringComparison.Ordinal))
+                                    {
+                                        await s.WriteAsync(Encoding.UTF8.GetBytes("Success\n"), proxyCts.Token);
+                                    }
+                                    else if (sh.Contains("com.genymobile.scrcpy.Server", StringComparison.Ordinal))
+                                    {
+                                        // Keep virtual scrcpy-server shell session alive until client closes or proxy shuts down
+                                        byte[] drain = new byte[64];
+                                        while (!proxyCts.IsCancellationRequested)
+                                        {
+                                            int n = await s.ReadAsync(drain, proxyCts.Token);
+                                            if (n <= 0) break;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        await s.WriteAsync(Encoding.UTF8.GetBytes("36\n"), proxyCts.Token);
+                                    }
+
+                                    return;
+                                }
+
+                                if (devSvc == "sync:")
+                                {
+                                    await s.WriteAsync(Encoding.ASCII.GetBytes("OKAY"), proxyCts.Token);
+                                    byte[] hdr = new byte[8];
+                                    while (!proxyCts.IsCancellationRequested)
+                                    {
+                                        await s.ReadExactlyAsync(hdr, proxyCts.Token);
+                                        string tag = Encoding.ASCII.GetString(hdr, 0, 4);
+                                        int len = BinaryPrimitives.ReadInt32LittleEndian(hdr.AsSpan(4));
+                                        if (tag == "QUIT") break;
+
+                                        if (tag == "SEND")
+                                        {
+                                            byte[] specBuf = new byte[len];
+                                            await s.ReadExactlyAsync(specBuf, proxyCts.Token);
+                                            string spec = Encoding.UTF8.GetString(specBuf);
+                                            string remotePath = spec.Split(',')[0];
+                                            using var ms = new MemoryStream();
+                                            while (true)
+                                            {
+                                                await s.ReadExactlyAsync(hdr, proxyCts.Token);
+                                                string dTag = Encoding.ASCII.GetString(hdr, 0, 4);
+                                                int dLen = BinaryPrimitives.ReadInt32LittleEndian(hdr.AsSpan(4));
+                                                if (dTag == "DONE") break;
+                                                byte[] chunk = new byte[dLen];
+                                                await s.ReadExactlyAsync(chunk, proxyCts.Token);
+                                                ms.Write(chunk, 0, chunk.Length);
+                                            }
+
+                                            virtualFs[remotePath] = ms.ToArray();
+                                            byte[] okSync = new byte[8];
+                                            Encoding.ASCII.GetBytes("OKAY", 0, 4, okSync, 0);
+                                            await s.WriteAsync(okSync, proxyCts.Token);
+                                        }
+                                        else if (tag == "RECV")
+                                        {
+                                            byte[] pathBuf = new byte[len];
+                                            await s.ReadExactlyAsync(pathBuf, proxyCts.Token);
+                                            string remotePath = Encoding.UTF8.GetString(pathBuf);
+                                            if (virtualFs.TryGetValue(remotePath, out byte[]? data))
+                                            {
+                                                int offset = 0;
+                                                while (offset < data.Length)
+                                                {
+                                                    int take = Math.Min(16384, data.Length - offset);
+                                                    byte[] dHdr = new byte[8];
+                                                    Encoding.ASCII.GetBytes("DATA", 0, 4, dHdr, 0);
+                                                    BinaryPrimitives.WriteInt32LittleEndian(dHdr.AsSpan(4), take);
+                                                    await s.WriteAsync(dHdr, proxyCts.Token);
+                                                    await s.WriteAsync(data.AsMemory(offset, take), proxyCts.Token);
+                                                    offset += take;
+                                                }
+
+                                                byte[] doneHdr = new byte[8];
+                                                Encoding.ASCII.GetBytes("DONE", 0, 4, doneHdr, 0);
+                                                await s.WriteAsync(doneHdr, proxyCts.Token);
+                                            }
+                                            else
+                                            {
+                                                byte[] failHdr = new byte[8];
+                                                Encoding.ASCII.GetBytes("FAIL", 0, 4, failHdr, 0);
+                                                BinaryPrimitives.WriteInt32LittleEndian(failHdr.AsSpan(4), 4);
+                                                await s.WriteAsync(failHdr, proxyCts.Token);
+                                                await s.WriteAsync(Encoding.ASCII.GetBytes("ENOENT"[..4]), proxyCts.Token);
+                                            }
+                                        }
+                                    }
+
+                                    return;
+                                }
+
+                                if (devSvc.StartsWith("localabstract:scrcpy_vidtest", StringComparison.Ordinal))
+                                {
+                                    await s.WriteAsync(Encoding.ASCII.GetBytes("OKAY"), proxyCts.Token);
+                                    int idx = Interlocked.Increment(ref forwardTunnelConnections);
+                                    // Send connection order index byte ('1' for video, '2' for audio) and echo incoming 4 bytes
+                                    await s.WriteAsync(new[] { (byte)('0' + idx) }, proxyCts.Token);
+                                    byte[] ping = new byte[4];
+                                    await s.ReadExactlyAsync(ping, proxyCts.Token);
+                                    await s.WriteAsync(ping, proxyCts.Token);
+                                    return;
+                                }
+
+                                if (devSvc.StartsWith("localabstract:scrcpy_", StringComparison.Ordinal))
+                                {
+                                    await s.WriteAsync(Encoding.ASCII.GetBytes("OKAY"), proxyCts.Token);
+                                    Interlocked.Increment(ref activeControlConnections);
+                                    activeControlStreams.Enqueue(s);
+                                    // scrcpy send_dummy_byte=true handshake
+                                    await s.WriteAsync(new byte[] { 0x00 }, proxyCts.Token);
+
+                                    // Push a device clipboard message (type 0 + big-endian length + UTF-8)
+                                    byte[] clipBytes = Encoding.UTF8.GetBytes("代理剪贴板同步OK");
+                                    byte[] clipMsg = new byte[1 + 4 + clipBytes.Length];
+                                    clipMsg[0] = ScrcpyPacketEncoder.DeviceMsgClipboard;
+                                    BinaryPrimitives.WriteInt32BigEndian(clipMsg.AsSpan(1, 4), clipBytes.Length);
+                                    Buffer.BlockCopy(clipBytes, 0, clipMsg, 5, clipBytes.Length);
+                                    await s.WriteAsync(clipMsg, proxyCts.Token);
+
+                                    // Read 32-byte touch packet from ScrcpyControlChannel
+                                    byte[] touchBuf = new byte[32];
+                                    await s.ReadExactlyAsync(touchBuf, proxyCts.Token);
+                                    receivedTouchPackets.Enqueue(touchBuf);
+
+                                    byte[] hold = new byte[64];
+                                    while (!proxyCts.IsCancellationRequested)
+                                    {
+                                        int n = await s.ReadAsync(hold, proxyCts.Token);
+                                        if (n <= 0) break;
+                                    }
+
+                                    return;
+                                }
+
+                                await WriteFailAsync(s, "unknown service: " + devSvc, proxyCts.Token);
+                            }
+                            catch
+                            {
+                            }
+                        }
+                    });
+                }
+            });
+
+            try
+            {
+                // Deliberately pass a non-existent dummy executable path to prove ZERO adb.exe processes are spawned!
+                string poisonExe = Path.Combine(dir.Path, "MyUniversalAdbGateway_NotAdbCli.exe");
+                var client = new AdbClient(poisonExe)
+                {
+                    ServerHost = "127.0.0.1",
+                    ServerPort = proxyPort,
+                    PreferSharedAdb = false
+                };
+
+                // 1. Endpoint discovery + device enumeration fallback ('host:devices-l' FAIL -> 'host:devices' OK)
+                var snap = await client.ScanDevicesAsync();
+                Assert.Equal(1, snap.Entries.Count);
+                Assert.Equal("127.0.0.1:5555", snap.Entries[0].Serial);
+                Assert.Equal(AdbTransportKind.Wireless, snap.Entries[0].Transport,
+                    "127.0.0.1:5555 proxied phone must NOT be misclassified as PC Android Emulator");
+
+                // ListUsbDevicesAsync must include proxied phone so SMS, Notification & PhysicalScreen sync work!
+                var monitorList = await client.ListUsbDevicesAsync();
+                Assert.Equal("127.0.0.1:5555", monitorList.UsbSerials.Single());
+
+                // 2. Pure Smart-Socket shell execution
+                string wm = await client.ShellAsync("127.0.0.1:5555", "wm size");
+                Assert.Equal("Physical size: 1200x2608\n", wm);
+
+                // 3. Screencap automatic fallback when custom proxy rejects 'exec:screencap -p' -> shell screencap + sync RECV!
+                using (var capStream = new MemoryStream())
+                {
+                    await client.ExecOutToStreamAsync("127.0.0.1:5555", ["screencap", "-p"], capStream);
+                    Assert.True(PngPayloadExtractor.TryExtract(capStream.GetBuffer().AsSpan(0, (int)capStream.Length), out _, out var dims, out _) &&
+                                dims == new Size(32, 64),
+                        "Screencap must fall back cleanly to shell + sync RECV when proxy lacks exec:");
+                }
+
+                // 4. Multi-chunk binary SyncPush & SyncPull + APK install
+                string srcBin = Path.Combine(dir.Path, "payload.bin");
+                string dstBin = Path.Combine(dir.Path, "pulled.bin");
+                byte[] randomPayload = RandomNumberGenerator.GetBytes(90 * 1024);
+                File.WriteAllBytes(srcBin, randomPayload);
+
+                await client.RunForDeviceAsync("127.0.0.1:5555", ["push", srcBin, "/sdcard/Download/payload.bin"]);
+                await client.RunForDeviceAsync("127.0.0.1:5555", ["pull", "/sdcard/Download/payload.bin", dstBin]);
+                Assert.True(randomPayload.SequenceEqual(File.ReadAllBytes(dstBin)), "Sync v1 push + pull must be bit-exact");
+
+                string sampleApk = Path.Combine(dir.Path, "app.apk");
+                File.WriteAllBytes(sampleApk, [1, 2, 3, 4]);
+                var installRes = await client.RunRawForDeviceAsync("127.0.0.1:5555", ["install", "-r", sampleApk]);
+                Assert.Equal(0, installRes.ExitCode);
+
+                // 5. Real ScrcpyControlChannel over custom proxy (zero 'adb forward', direct localabstract Smart-Socket!)
+                string fakeScrcpyDir = Path.Combine(dir.Path, "scrcpy");
+                Directory.CreateDirectory(fakeScrcpyDir);
+                string fakeScrcpyExe = Path.Combine(fakeScrcpyDir, "scrcpy.exe");
+                File.WriteAllBytes(Path.Combine(fakeScrcpyDir, "scrcpy-server"), [0x50, 0x4B, 0x03, 0x04]);
+
+                var clipboardTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                await using (var control = new ScrcpyControlChannel(client))
+                {
+                    control.ClipboardReceived += text => clipboardTcs.TrySetResult(text);
+                    await control.OpenAsync("127.0.0.1:5555", fakeScrcpyExe, stayAwake: true);
+                    Assert.True(control.Connected, "ScrcpyControlChannel must connect directly via Smart-Socket without adb forward");
+
+                    string syncedClip = await clipboardTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                    Assert.Equal("代理剪贴板同步OK", syncedClip);
+
+                    control.SendTouch(0, TouchAction.Down, new Point(600, 1300), new Size(1200, 2608));
+                    var deadline = DateTime.UtcNow.AddSeconds(3);
+                    while (receivedTouchPackets.IsEmpty && DateTime.UtcNow < deadline)
+                    {
+                        await Task.Delay(20);
+                    }
+
+                    Assert.True(receivedTouchPackets.TryDequeue(out byte[]? pkt) &&
+                                pkt.Length == 32 &&
+                                pkt[0] == ScrcpyPacketEncoder.TypeInjectTouchEvent,
+                        "Touch control packet must arrive on virtual phone over custom Universal ADB Proxy");
+                }
+
+                // 6. Real child OS process AdbCliShim + LocalAdbForwardBridge multi-socket FIFO video/audio forward test!
+                int bridgeCtrlPort = LocalAdbForwardBridge.Shared.EnsureControlServerStarted();
+                string selfExe = Environment.ProcessPath!;
+                var shimPsi = new ProcessStartInfo(selfExe)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                shimPsi.Environment[AdbCliShim.ShimEnableEnv] = "1";
+                shimPsi.Environment[AdbCliShim.ShimHostEnv] = "127.0.0.1";
+                shimPsi.Environment[AdbCliShim.ShimPortEnv] = proxyPort.ToString();
+                shimPsi.Environment[AdbCliShim.ShimBridgePortEnv] = bridgeCtrlPort.ToString();
+                shimPsi.Environment[AdbCliShim.ShimSessionEnv] = "test-vid-session";
+                foreach (string a in new[] { "-s", "127.0.0.1:5555", "forward", "tcp:0", "localabstract:scrcpy_vidtest" })
+                {
+                    shimPsi.ArgumentList.Add(a);
+                }
+
+                int forwardedLocalPort;
+                using (var shimProc = Process.Start(shimPsi)!)
+                {
+                    string stdOut = (await shimProc.StandardOutput.ReadToEndAsync()).Trim();
+                    await shimProc.WaitForExitAsync();
+                    Assert.Equal(0, shimProc.ExitCode);
+                    Assert.True(int.TryParse(stdOut, out forwardedLocalPort) && forwardedLocalPort > 0,
+                        $"AdbCliShim forward tcp:0 must return bound local port, got: '{stdOut}'");
+                }
+
+                // Connect video socket (#1) then audio socket (#2) through LocalAdbForwardBridge and verify FIFO order
+                using (var videoSock = new TcpClient { NoDelay = true })
+                using (var audioSock = new TcpClient { NoDelay = true })
+                {
+                    await videoSock.ConnectAsync("127.0.0.1", forwardedLocalPort);
+                    byte[] vIdx = new byte[1];
+                    await videoSock.GetStream().ReadExactlyAsync(vIdx);
+                    Assert.Equal((byte)'1', vIdx[0], "First forwarded scrcpy socket must be video (#1)");
+
+                    await audioSock.ConnectAsync("127.0.0.1", forwardedLocalPort);
+                    byte[] aIdx = new byte[1];
+                    await audioSock.GetStream().ReadExactlyAsync(aIdx);
+                    Assert.Equal((byte)'2', aIdx[0], "Second forwarded scrcpy socket must be audio (#2)");
+
+                    await videoSock.GetStream().WriteAsync("VID!"u8.ToArray());
+                    await audioSock.GetStream().WriteAsync("AUD!"u8.ToArray());
+                    byte[] vEcho = new byte[4];
+                    byte[] aEcho = new byte[4];
+                    await videoSock.GetStream().ReadExactlyAsync(vEcho);
+                    await audioSock.GetStream().ReadExactlyAsync(aEcho);
+                    Assert.Equal("VID!", Encoding.ASCII.GetString(vEcho));
+                    Assert.Equal("AUD!", Encoding.ASCII.GetString(aEcho));
+                }
+
+                LocalAdbForwardBridge.Shared.StopSession("test-vid-session");
+                Assert.False(hostKillReceived, "Universal ADB Proxy MUST NEVER receive host:kill despite protocol 0028 != 0029!");
+            }
+            finally
+            {
+                proxyCts.Cancel();
+                proxyListener.Stop();
+                try { await proxyLoop; } catch { }
             }
         });
     }

@@ -10,7 +10,10 @@ internal sealed record EmulatorStreamOptions(
     string VideoCodec = "h264",
     bool LowLatencyEncoder = true,
     int AdbServerPort = 5037,
-    bool AdbUseLibUsb = false)
+    bool AdbUseLibUsb = false,
+    string AdbServerHost = "127.0.0.1",
+    bool UseAdbShim = false,
+    bool ForceAdbForward = false)
 {
     public static EmulatorStreamOptions Default { get; } = new();
 }
@@ -42,9 +45,10 @@ internal sealed class EmulatorSettings
     public bool SyncClipboardFromPhone { get; set; } = true;
     public bool TouchScrollFallback { get; set; }
 
-    // Default to native Windows WinUSB backend (ADB_LIBUSB=0) and non-destructive sharing of any existing host ADB server!
+    // Default to native Windows WinUSB backend (ADB_LIBUSB=0) and non-destructive sharing of any existing host ADB server / Universal ADB Service!
     public bool PreferSharedAdb { get; set; } = true;
     public bool AdbUseLibUsb { get; set; }
+    public string AdbServerHost { get; set; } = "127.0.0.1";
     public int AdbServerPort { get; set; } = 5037;
 
     public EmulatorStreamOptions ToStreamOptions()
@@ -60,7 +64,8 @@ internal sealed class EmulatorSettings
             VideoCodec,
             LowLatencyEncoder,
             AdbServerPort,
-            AdbUseLibUsb);
+            AdbUseLibUsb,
+            AdbServerHost);
     }
 
     public void Normalize()
@@ -91,7 +96,8 @@ internal sealed class EmulatorSettings
         string codec = (VideoCodec ?? "h264").Trim().ToLowerInvariant();
         VideoCodec = SupportedCodecs.Contains(codec) ? codec : "h264";
         KeyHintOpacityPercent = Math.Clamp(KeyHintOpacityPercent, 15, 85);
-        AdbServerPort = AdbServerPort is >= 1024 and <= 65535 ? AdbServerPort : 5037;
+        AdbServerHost = string.IsNullOrWhiteSpace(AdbServerHost) ? "127.0.0.1" : AdbServerHost.Trim();
+        AdbServerPort = AdbServerPort is >= 1 and <= 65535 ? AdbServerPort : 5037;
     }
 
     public EmulatorSettings Clone() => new()
@@ -113,6 +119,7 @@ internal sealed class EmulatorSettings
         TouchScrollFallback = TouchScrollFallback,
         PreferSharedAdb = PreferSharedAdb,
         AdbUseLibUsb = AdbUseLibUsb,
+        AdbServerHost = AdbServerHost,
         AdbServerPort = AdbServerPort
     };
 }

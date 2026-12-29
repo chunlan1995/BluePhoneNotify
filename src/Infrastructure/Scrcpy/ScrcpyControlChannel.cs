@@ -23,6 +23,8 @@ internal sealed class ScrcpyControlChannel : IControlChannel
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
 
     private TcpClient? _client;
+    private TcpClient? _serverShellSocket;
+    private volatile bool _serverShellExited;
     private Process? _serverProcess;
     private string _forwardedPort = "";
     private CancellationTokenSource? _sessionCts;
@@ -54,6 +56,73 @@ internal sealed class ScrcpyControlChannel : IControlChannel
 
         try
         {
+            string serverCmd =
+                $"CLASSPATH={RemoteServerJar} app_process / com.genymobile.scrcpy.Server 5.0.1 " +
+                $"scid={scid} video=false audio=false control=true tunnel_forward=true " +
+                $"send_device_meta=false send_dummy_byte=true clipboard_autosync=true " +
+                $"power_on=false stay_awake={(stayAwake ? "true" : "false")} keep_active=true";
+
+            if (_adb is AdbClient realAdb)
+            {
+                var ep = await realAdb.EnsureDaemonOrProxyReadyAsync(ct).ConfigureAwait(false);
+                await AdbSmartSocketClient.SyncPushAsync(ep.Host, ep.Port, serial, serverLocalPath, RemoteServerJar, unixMode: 420, ct)
+                    .ConfigureAwait(false);
+
+                _serverShellExited = false;
+                _serverShellSocket = await AdbSmartSocketClient.OpenDeviceServiceStreamAsync(
+                    ep.Host,
+                    ep.Port,
+                    serial,
+                    "shell:" + serverCmd,
+                    ct,
+                    TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                _ = CaptureServerStreamOutputAsync(_serverShellSocket.GetStream());
+
+                var deadline = DateTime.UtcNow.AddSeconds(8);
+                while (DateTime.UtcNow < deadline)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (_serverShellExited)
+                    {
+                        await Task.Delay(50, ct).ConfigureAwait(false);
+                        throw new IOException(FormatControlServerFailure(_lastServerError, "手机触控服务启动失败。"));
+                    }
+
+                    TcpClient? candidate = null;
+                    try
+                    {
+                        using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        attemptCts.CancelAfter(850);
+                        candidate = await AdbSmartSocketClient.OpenDeviceServiceStreamAsync(
+                            ep.Host,
+                            ep.Port,
+                            serial,
+                            "localabstract:scrcpy_" + scid,
+                            attemptCts.Token,
+                            TimeSpan.FromMilliseconds(850)).ConfigureAwait(false);
+                        candidate.NoDelay = true;
+                        candidate.SendTimeout = 200;
+
+                        var hello = new byte[1];
+                        await candidate.GetStream().ReadExactlyAsync(hello, attemptCts.Token).ConfigureAwait(false);
+
+                        _client = candidate;
+                        _sessionCts = new CancellationTokenSource();
+                        Volatile.Write(ref _connected, 1);
+                        _writerTask = Task.Run(() => WriteLoopAsync(_sessionCts.Token));
+                        _drainTask = Task.Run(() => DrainLoopAsync(_sessionCts.Token));
+                        return;
+                    }
+                    catch (Exception e) when (e is SocketException or IOException or OperationCanceledException && !ct.IsCancellationRequested)
+                    {
+                        candidate?.Dispose();
+                        await Task.Delay(90, ct).ConfigureAwait(false);
+                    }
+                }
+
+                throw new IOException(FormatControlServerFailure(_lastServerError, "连接触控服务超时。"));
+            }
+
             await _adb.RunForDeviceAsync(serial, ["push", serverLocalPath, RemoteServerJar], ct).ConfigureAwait(false);
             string portOutput = await _adb.RunForDeviceAsync(
                 serial,
@@ -67,18 +136,12 @@ internal sealed class ScrcpyControlChannel : IControlChannel
             }
 
             _forwardedPort = portText;
-            string serverCmd =
-                $"CLASSPATH={RemoteServerJar} app_process / com.genymobile.scrcpy.Server 5.0.1 " +
-                $"scid={scid} video=false audio=false control=true tunnel_forward=true " +
-                $"send_device_meta=false send_dummy_byte=true clipboard_autosync=true " +
-                $"power_on=false stay_awake={(stayAwake ? "true" : "false")} keep_active=true";
-
             _serverProcess = _adb.StartProcess("-s", serial, "shell", serverCmd);
             _ = CaptureServerOutputAsync(_serverProcess.StandardOutput);
             _ = CaptureServerOutputAsync(_serverProcess.StandardError);
 
-            var deadline = DateTime.UtcNow.AddSeconds(8);
-            while (DateTime.UtcNow < deadline)
+            var legacyDeadline = DateTime.UtcNow.AddSeconds(8);
+            while (DateTime.UtcNow < legacyDeadline)
             {
                 ct.ThrowIfCancellationRequested();
                 if (_serverProcess.HasExited)
@@ -116,6 +179,19 @@ internal sealed class ScrcpyControlChannel : IControlChannel
         {
             await DisposeAsync().ConfigureAwait(false);
             throw;
+        }
+    }
+
+    private async Task CaptureServerStreamOutputAsync(Stream stream)
+    {
+        try
+        {
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 2048, leaveOpen: true);
+            await CaptureServerOutputAsync(reader).ConfigureAwait(false);
+        }
+        finally
+        {
+            _serverShellExited = true;
         }
     }
 
@@ -552,6 +628,15 @@ internal sealed class ScrcpyControlChannel : IControlChannel
 
         _sessionCts?.Dispose();
         _sessionCts = null;
+
+        try
+        {
+            _serverShellSocket?.Dispose();
+        }
+        catch
+        {
+        }
+        _serverShellSocket = null;
 
         if (_serverProcess != null)
         {
