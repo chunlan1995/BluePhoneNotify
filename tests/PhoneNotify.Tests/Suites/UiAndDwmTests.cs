@@ -128,6 +128,17 @@ internal static class UiAndDwmTests
             surface.Update(new Rectangle(0, 0, 640, 360), new Rectangle(0, 0, 900, 600), false);
             Assert.False(surface.Visible, "Hidden page must hide DWM thumbnail");
 
+            // Verify 1:1 physical pixel viewport sync resizes offscreen source window dynamically so DWM never upscales a blurry low-DPI buffer
+            using (var syncedSurface = new LiveVideoSurface(host.Handle, source.Handle, syncSourceToViewport: true))
+            {
+                _ = syncedSurface.Update(new Rectangle(0, 0, 860, 484), new Rectangle(0, 0, 900, 600), true);
+                System.Windows.Forms.Application.DoEvents();
+                DwmFlush();
+                _ = syncedSurface.Update(new Rectangle(0, 0, 860, 484), new Rectangle(0, 0, 900, 600), true);
+                Assert.True(syncedSurface.CurrentSourceSurfaceSize.Width >= 858 && syncedSurface.CurrentSourceSurfaceSize.Height >= 482,
+                    $"Synced DWM source surface must grow to match 860x484 viewport, got {syncedSurface.CurrentSourceSurfaceSize}");
+            }
+
             // Verify Emulator MainForm keeps Workbench visible when opening pop-out sub-windows, and hides overlay cleanly on exit
             using var dir = new TempTestDirectory("overlay-clean");
             using var app = Program.BuildApplication(new AppPaths(dir.Path), previewMode: true);

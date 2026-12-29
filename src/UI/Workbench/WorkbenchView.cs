@@ -227,6 +227,7 @@ internal sealed class WorkbenchView : UserControl
     private bool _recordingKey;
     private bool _syncingProfiles;
     private bool _fitQueued;
+    private bool _hostInteractiveResizing;
     private bool _immersiveHidden;
     private bool _physicalPanelKnownOff;
     private long _lastFastInputTickMs;
@@ -778,13 +779,73 @@ internal sealed class WorkbenchView : UserControl
             _qualityMenu.Items.Clear();
             var s = _controller.Settings;
 
-            _qualityMenu.Items.Add(new ToolStripLabel("推流分辨率上限 (越低延迟越小)") { ForeColor = ThemePalette.Muted });
+            _qualityMenu.Items.Add(new ToolStripLabel("一键清晰度预设") { ForeColor = ThemePalette.AccentHover });
+            var presetUltra = new ToolStripMenuItem("✦ 超清原画 · 原生1:1 + H.265 + 48Mbps (极致清晰·推荐)")
+            {
+                Checked = s.MaxVideoSize == 0 &&
+                          string.Equals(s.VideoCodec, "h265", StringComparison.OrdinalIgnoreCase) &&
+                          s.VideoBitrateMbps >= 40 &&
+                          !s.LowLatencyEncoder &&
+                          s.MipmapSharpRender
+            };
+            presetUltra.Click += (_, _) => UiAsyncHelper.RunSafe(
+                this,
+                () => _controller.ApplyStreamQualityAndRestartIfStreamingAsync(cfg =>
+                {
+                    cfg.MaxVideoSize = 0;
+                    cfg.VideoCodec = "h265";
+                    cfg.VideoBitrateMbps = 48;
+                    cfg.LowLatencyEncoder = false;
+                    cfg.MipmapSharpRender = true;
+                }),
+                err => _statusLabel.Text = err.Message);
+            _qualityMenu.Items.Add(presetUltra);
+
+            var presetEsports = new ToolStripMenuItem("⚡ 电竞高刷 · 原生1:1 + H.264 + 36Mbps + 零缓冲")
+            {
+                Checked = s.MaxVideoSize == 0 &&
+                          string.Equals(s.VideoCodec, "h264", StringComparison.OrdinalIgnoreCase) &&
+                          s.VideoBitrateMbps >= 32 &&
+                          s.LowLatencyEncoder
+            };
+            presetEsports.Click += (_, _) => UiAsyncHelper.RunSafe(
+                this,
+                () => _controller.ApplyStreamQualityAndRestartIfStreamingAsync(cfg =>
+                {
+                    cfg.MaxVideoSize = 0;
+                    cfg.VideoCodec = "h264";
+                    cfg.VideoBitrateMbps = 36;
+                    cfg.LowLatencyEncoder = true;
+                    cfg.MipmapSharpRender = true;
+                }),
+                err => _statusLabel.Text = err.Message);
+            _qualityMenu.Items.Add(presetEsports);
+
+            var presetLite = new ToolStripMenuItem("🚀 均衡兼容 · 1600p + H.264 + 20Mbps (弱线材/无线ADB)")
+            {
+                Checked = s.MaxVideoSize == 1600 && s.VideoBitrateMbps <= 24
+            };
+            presetLite.Click += (_, _) => UiAsyncHelper.RunSafe(
+                this,
+                () => _controller.ApplyStreamQualityAndRestartIfStreamingAsync(cfg =>
+                {
+                    cfg.MaxVideoSize = 1600;
+                    cfg.VideoCodec = "h264";
+                    cfg.VideoBitrateMbps = 20;
+                    cfg.LowLatencyEncoder = false;
+                    cfg.MipmapSharpRender = true;
+                }),
+                err => _statusLabel.Text = err.Message);
+            _qualityMenu.Items.Add(presetLite);
+
+            _qualityMenu.Items.Add(new ToolStripSeparator());
+            _qualityMenu.Items.Add(new ToolStripLabel("推流分辨率 (原生 = 手机1:1全像素直出)") { ForeColor = ThemePalette.Muted });
             foreach (var (maxSz, title) in new[]
             {
-                (1280, "极速竞技 · 1280p (最低延迟)"),
-                (1600, "高清低延迟 · 1600p (推荐)"),
+                (0, "原生全分辨率 · 1:1 最清晰 (推荐)"),
                 (1920, "全高清 · 1920p"),
-                (0, "原生分辨率 · 不限尺寸")
+                (1600, "高清 · 1600p"),
+                (1280, "省流 · 1280p")
             })
             {
                 int captured = maxSz;
@@ -810,13 +871,15 @@ internal sealed class WorkbenchView : UserControl
             }
 
             _qualityMenu.Items.Add(new ToolStripSeparator());
-            _qualityMenu.Items.Add(new ToolStripLabel("视频码率与硬件低延迟") { ForeColor = ThemePalette.Muted });
+            _qualityMenu.Items.Add(new ToolStripLabel("视频码率与超清抗锯齿 (码率越高动态画面越清晰)") { ForeColor = ThemePalette.Muted });
             foreach (var (mbps, title) in new[]
             {
-                (8, "流畅 · 8 Mbps"),
-                (12, "均衡低延迟 · 12 Mbps (推荐)"),
-                (16, "高清 · 16 Mbps"),
-                (32, "原画 · 32 Mbps")
+                (16, "省流 · 16 Mbps"),
+                (24, "高清 · 24 Mbps"),
+                (36, "超清 · 36 Mbps"),
+                (40, "超清原画 · 40 Mbps (默认)"),
+                (48, "蓝光原画 · 48 Mbps"),
+                (64, "无损极限 · 64 Mbps (USB 3.0推荐)")
             })
             {
                 int captured = mbps;
@@ -828,12 +891,36 @@ internal sealed class WorkbenchView : UserControl
                 _qualityMenu.Items.Add(item);
             }
 
-            var lowLatItem = new ToolStripMenuItem("硬件零缓冲编码 (low-latency=1)") { Checked = s.LowLatencyEncoder };
+            var mipmapItem = new ToolStripMenuItem("OpenGL 三线性 Mipmap 锐利抗锯齿 (消除文字发虚)") { Checked = s.MipmapSharpRender };
+            mipmapItem.Click += (_, _) => UiAsyncHelper.RunSafe(
+                this,
+                () => _controller.ApplyStreamQualityAndRestartIfStreamingAsync(cfg => cfg.MipmapSharpRender = !cfg.MipmapSharpRender),
+                err => _statusLabel.Text = err.Message);
+            _qualityMenu.Items.Add(mipmapItem);
+
+            var lowLatItem = new ToolStripMenuItem("强制编码器零前瞻 (low-latency=1 · 关闭可提升高速运动清晰度)") { Checked = s.LowLatencyEncoder };
             lowLatItem.Click += (_, _) => UiAsyncHelper.RunSafe(
                 this,
                 () => _controller.ApplyStreamQualityAndRestartIfStreamingAsync(cfg => cfg.LowLatencyEncoder = !cfg.LowLatencyEncoder),
                 err => _statusLabel.Text = err.Message);
             _qualityMenu.Items.Add(lowLatItem);
+
+            _qualityMenu.Items.Add(new ToolStripSeparator());
+            _qualityMenu.Items.Add(new ToolStripLabel("编码格式") { ForeColor = ThemePalette.Muted });
+            foreach (var (codec, title) in new[]
+            {
+                ("h265", "H.265 / HEVC (同码率清晰度提升 50% · 推荐)"),
+                ("h264", "H.264 / AVC (旧机型兼容)")
+            })
+            {
+                string captured = codec;
+                var item = new ToolStripMenuItem(title) { Checked = string.Equals(s.VideoCodec, captured, StringComparison.OrdinalIgnoreCase) };
+                item.Click += (_, _) => UiAsyncHelper.RunSafe(
+                    this,
+                    () => _controller.ApplyStreamQualityAndRestartIfStreamingAsync(cfg => cfg.VideoCodec = captured),
+                    err => _statusLabel.Text = err.Message);
+                _qualityMenu.Items.Add(item);
+            }
 
             _qualityMenu.Items.Add(new ToolStripSeparator());
             _qualityMenu.Items.Add(new ToolStripLabel("音频延迟档位") { ForeColor = ThemePalette.Muted });
@@ -864,18 +951,6 @@ internal sealed class WorkbenchView : UserControl
                 }),
                 err => _statusLabel.Text = err.Message);
             _qualityMenu.Items.Add(opusAudioItem);
-
-            _qualityMenu.Items.Add(new ToolStripSeparator());
-            foreach (var (codec, title) in new[] { ("h264", "H.264 编码 (最低解码延迟)"), ("h265", "H.265 编码 (更高画质)") })
-            {
-                string captured = codec;
-                var item = new ToolStripMenuItem(title) { Checked = string.Equals(s.VideoCodec, captured, StringComparison.OrdinalIgnoreCase) };
-                item.Click += (_, _) => UiAsyncHelper.RunSafe(
-                    this,
-                    () => _controller.ApplyStreamQualityAndRestartIfStreamingAsync(cfg => cfg.VideoCodec = captured),
-                    err => _statusLabel.Text = err.Message);
-                _qualityMenu.Items.Add(item);
-            }
 
             _qualityMenu.Items.Add(new ToolStripSeparator());
             _qualityMenu.Items.Add(new ToolStripLabel("游玩 HUD 键位透明度") { ForeColor = ThemePalette.Muted });
@@ -960,6 +1035,7 @@ internal sealed class WorkbenchView : UserControl
 
     public void BeginWindowChange()
     {
+        _hostInteractiveResizing = true;
         if (_controller.IsSwiping)
         {
             return;
@@ -967,6 +1043,12 @@ internal sealed class WorkbenchView : UserControl
 
         _controller.ExitPlayModeIfActive();
         ResetLocalPointerState();
+    }
+
+    public void EndWindowChange()
+    {
+        _hostInteractiveResizing = false;
+        FitLiveVideo();
     }
 
     public void PrepareImmediateHideForExit()
@@ -1135,7 +1217,12 @@ internal sealed class WorkbenchView : UserControl
             var image = _controller.GetImageRect(_canvas.ClientSize);
             image.Offset(origin);
 
-            _liveVideo.Update(image, new Rectangle(origin, screenBounds.Size), shouldShow);
+            bool resizedAsync = _liveVideo.Update(image, new Rectangle(origin, screenBounds.Size), shouldShow, allowSourceResize: !_hostInteractiveResizing);
+            if (resizedAsync)
+            {
+                // Re-query DwmQueryThumbnailSourceSize once SDL3 finishes processing its async WM_SIZE swapchain resize
+                _ = RefreshAfterSourceResizeAsync();
+            }
 
             if (_overlay != null && !_overlay.IsDisposed)
             {
@@ -1157,6 +1244,21 @@ internal sealed class WorkbenchView : UserControl
         catch (Exception e)
         {
             UiAsyncHelper.RunSafe(this, () => _controller.HandleDisconnectAsync("无法更新实时画面：" + e.Message));
+        }
+    }
+
+    private async Task RefreshAfterSourceResizeAsync()
+    {
+        try
+        {
+            await Task.Delay(110);
+            if (!IsDisposed && _liveVideo != null && !_hostInteractiveResizing)
+            {
+                FitLiveVideo();
+            }
+        }
+        catch
+        {
         }
     }
 
@@ -1560,7 +1662,7 @@ internal sealed class WorkbenchView : UserControl
         _audioToggle.Invalidate();
 
         string sizeBadge = s.MaxVideoSize > 0 ? $"{s.MaxVideoSize}P" : "原生";
-        _qualityButton.Text = $"{s.MaxFps}FPS · {sizeBadge} ▾";
+        _qualityButton.Text = $"{s.MaxFps}FPS·{sizeBadge}·{s.VideoBitrateMbps}M ▾";
         _qualityButton.Invalidate();
 
         _hudToggle.Selected = s.ShowKeyHintsInPlay;
@@ -2172,7 +2274,7 @@ internal sealed class WorkbenchView : UserControl
         }
 
         _liveVideo?.Dispose();
-        _liveVideo = new LiveVideoSurface(host.Handle, _controller.VideoWindowHandle);
+        _liveVideo = new LiveVideoSurface(host.Handle, _controller.VideoWindowHandle, syncSourceToViewport: true);
         AttachOverlayForHost(host);
 
         _rawInput.Register(host.Handle);

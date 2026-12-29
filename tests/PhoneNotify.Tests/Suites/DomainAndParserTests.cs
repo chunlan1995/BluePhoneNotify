@@ -155,15 +155,17 @@ internal static class DomainAndParserTests
                     AudioBufferMs: 15,
                     MaxFps: 120,
                     MaxVideoSize: 1600,
-                    VideoBitrateMbps: 12,
-                    VideoCodec: "h264",
-                    LowLatencyEncoder: true));
+                    VideoBitrateMbps: 36,
+                    VideoCodec: "h265",
+                    LowLatencyEncoder: true,
+                    MipmapSharpRender: true));
             Assert.True(audioArgs.Contains("--window-borderless") &&
                         audioArgs.Contains("--display-id=0") &&
                         audioArgs.Contains("--window-width=720") &&
                         audioArgs.Contains("--window-height=1600") &&
                         audioArgs.Contains("--max-size=1600") &&
-                        audioArgs.Contains("--no-mipmaps") &&
+                        audioArgs.Contains("--render-driver=opengl") &&
+                        !audioArgs.Contains("--no-mipmaps") &&
                         audioArgs.Contains("--video-buffer=0") &&
                         audioArgs.Contains("--video-codec-options=low-latency=1,priority=0") &&
                         audioArgs.Contains("--window-x=-32000") &&
@@ -174,8 +176,15 @@ internal static class DomainAndParserTests
                         audioArgs.Contains("--audio-output-buffer=5") &&
                         !audioArgs.Contains("--no-audio") &&
                         audioArgs.Contains("--max-fps=120") &&
-                        audioArgs.Contains("--video-bit-rate=12M") &&
-                        audioArgs.Contains("--video-codec=h264"), "Low-latency RAW audio & video stream args missing required flags");
+                        audioArgs.Contains("--video-bit-rate=36M") &&
+                        audioArgs.Contains("--video-codec=h265"), "Ultra-clear OpenGL mipmap + H.265 stream args missing required flags");
+
+            var d3dFallbackArgs = ScrcpyVideoProcess.BuildArguments(
+                "usb",
+                new Size(1080, 2400),
+                new EmulatorStreamOptions(MipmapSharpRender: false));
+            Assert.True(d3dFallbackArgs.Contains("--no-mipmaps") && !d3dFallbackArgs.Contains("--render-driver=opengl"),
+                "Disabling MipmapSharpRender must fall back to D3D11 --no-mipmaps");
 
             // Verify CoalesceWriteBatch merges consecutive Move packets for the same pointerId without dropping Down/Up
             var rawBurst = new List<ScrcpyControlChannel.WriteItem>

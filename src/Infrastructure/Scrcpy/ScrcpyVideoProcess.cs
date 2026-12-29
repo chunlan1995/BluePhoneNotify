@@ -157,19 +157,28 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
     public static string[] BuildArguments(string serial, Size screen = default, EmulatorStreamOptions? options = null)
     {
         var opts = options ?? EmulatorStreamOptions.Default;
-        var args = new List<string>(26)
+        var args = new List<string>(28)
         {
             "--serial=" + serial,
             "--display-id=0",
             "--no-control",
             "--no-power-on",
-            "--no-mipmaps",
             "--video-buffer=0",
             "--window-borderless",
             "--window-x=-32000",
             "--window-y=-32000",
             "--window-title=PhoneNotify - 手机模拟器"
         };
+
+        if (opts.MipmapSharpRender)
+        {
+            // OpenGL 3.0+ enables scrcpy's GPU hardware glGenerateMipmap trilinear filtering for razor-sharp text & UI downscaling!
+            args.Add("--render-driver=opengl");
+        }
+        else
+        {
+            args.Add("--no-mipmaps");
+        }
 
         if (opts.ForceAdbForward)
         {
@@ -201,7 +210,7 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
 
         if (opts.VideoBitrateMbps > 0)
         {
-            args.Add("--video-bit-rate=" + Math.Clamp(opts.VideoBitrateMbps, 2, 64) + "M");
+            args.Add("--video-bit-rate=" + Math.Clamp(opts.VideoBitrateMbps, 4, 96) + "M");
         }
 
         string codec = string.IsNullOrWhiteSpace(opts.VideoCodec) ? "h264" : opts.VideoCodec.Trim().ToLowerInvariant();
@@ -240,31 +249,43 @@ internal sealed class ScrcpyVideoProcess : IVideoProcess
         }
         catch (IOException) when (!ct.IsCancellationRequested)
         {
-            // Automatic compatibility fallback for vendor ROMs rejecting low-latency codec keys or audio projection
-            bool retried = false;
-            if (effective.LowLatencyEncoder)
+            // Progressive hardware compatibility fallback chain:
+            // 1) H.265 -> H.264 + LowLatencyEncoder off
+            // 2) OpenGL Mipmap -> Direct3D11
+            // 3) Audio projection off
+            var candidates = new List<EmulatorStreamOptions>();
+            if (string.Equals(effective.VideoCodec, "h265", StringComparison.OrdinalIgnoreCase) || effective.LowLatencyEncoder)
             {
-                effective = effective with { LowLatencyEncoder = false };
-                retried = true;
+                candidates.Add(effective with { VideoCodec = "h264", LowLatencyEncoder = false });
             }
 
-            if (retried)
+            if (effective.MipmapSharpRender)
             {
-                try
-                {
-                    return await StartCoreAsync(scrcpyExecutable, adbExecutable, serial, initialScreen, effective, ct).ConfigureAwait(false);
-                }
-                catch (IOException) when (effective.AudioEnabled && !ct.IsCancellationRequested)
-                {
-                    effective = effective with { AudioEnabled = false };
-                    return await StartCoreAsync(scrcpyExecutable, adbExecutable, serial, initialScreen, effective, ct).ConfigureAwait(false);
-                }
+                candidates.Add(effective with { VideoCodec = "h264", LowLatencyEncoder = false, MipmapSharpRender = false });
             }
 
             if (effective.AudioEnabled)
             {
-                effective = effective with { AudioEnabled = false };
-                return await StartCoreAsync(scrcpyExecutable, adbExecutable, serial, initialScreen, effective, ct).ConfigureAwait(false);
+                candidates.Add(effective with { VideoCodec = "h264", LowLatencyEncoder = false, MipmapSharpRender = false, AudioEnabled = false });
+            }
+
+            Exception? lastErr = null;
+            foreach (var fallback in candidates)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    return await StartCoreAsync(scrcpyExecutable, adbExecutable, serial, initialScreen, fallback, ct).ConfigureAwait(false);
+                }
+                catch (IOException ex) when (!ct.IsCancellationRequested)
+                {
+                    lastErr = ex;
+                }
+            }
+
+            if (lastErr != null)
+            {
+                throw lastErr;
             }
 
             throw;

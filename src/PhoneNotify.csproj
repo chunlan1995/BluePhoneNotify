@@ -9,8 +9,8 @@
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <Product>BluePhoneNotify</Product>
     <AssemblyTitle>BluePhoneNotify</AssemblyTitle>
-    <Version>2.0.9</Version>
-    <FileVersion>2.0.9.0</FileVersion>
+    <Version>2.1.0</Version>
+    <FileVersion>2.1.0.0</FileVersion>
   </PropertyGroup>
 
   <ItemGroup>

@@ -27,10 +27,30 @@ internal sealed class EmulatorSettingsStore
 
         try
         {
-            var loaded = JsonSerializer.Deserialize<EmulatorSettings>(File.ReadAllText(_filePath));
+            string rawJson = File.ReadAllText(_filePath);
+            var loaded = JsonSerializer.Deserialize<EmulatorSettings>(rawJson);
             if (loaded == null)
             {
                 return new EmulatorSettings();
+            }
+
+            // Note: JsonSerializer sets QualitySchemaVersion to property initializer (2) unless explicitly missing in legacy JSON;
+            // check rawJson for "QualitySchemaVersion" so legacy low-bitrate configs (12-16Mbps H.264) auto-upgrade once to Ultra-Clear!
+            if (!rawJson.Contains("\"QualitySchemaVersion\"", StringComparison.Ordinal))
+            {
+                if (loaded.VideoBitrateMbps <= 16)
+                {
+                    loaded.MaxVideoSize = 0;
+                    loaded.VideoBitrateMbps = 40;
+                    loaded.VideoCodec = "h265";
+                    loaded.LowLatencyEncoder = false;
+                }
+
+                loaded.MipmapSharpRender = true;
+                loaded.QualitySchemaVersion = EmulatorSettings.CurrentQualitySchemaVersion;
+                loaded.Normalize();
+                try { Save(loaded); } catch { }
+                return loaded;
             }
 
             loaded.Normalize();

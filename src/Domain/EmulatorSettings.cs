@@ -5,36 +5,42 @@ internal sealed record EmulatorStreamOptions(
     string AudioCodec = "raw",
     int AudioBufferMs = 15,
     int MaxFps = 90,
-    int MaxVideoSize = 1600,
-    int VideoBitrateMbps = 12,
-    string VideoCodec = "h264",
-    bool LowLatencyEncoder = true,
+    int MaxVideoSize = 0,
+    int VideoBitrateMbps = 40,
+    string VideoCodec = "h265",
+    bool LowLatencyEncoder = false,
     int AdbServerPort = 5037,
     bool AdbUseLibUsb = false,
     string AdbServerHost = "127.0.0.1",
     bool UseAdbShim = false,
-    bool ForceAdbForward = false)
+    bool ForceAdbForward = false,
+    bool MipmapSharpRender = true)
 {
     public static EmulatorStreamOptions Default { get; } = new();
 }
 
 internal sealed class EmulatorSettings
 {
+    public const int CurrentQualitySchemaVersion = 2;
+
     public static readonly int[] SupportedFps = [60, 90, 120];
-    public static readonly int[] SupportedMaxSizes = [1280, 1600, 1920, 0];
-    public static readonly int[] SupportedBitratesMbps = [8, 12, 16, 32];
-    public static readonly string[] SupportedCodecs = ["h264", "h265"];
+    public static readonly int[] SupportedMaxSizes = [0, 1920, 1600, 1280];
+    public static readonly int[] SupportedBitratesMbps = [16, 24, 36, 48, 64];
+    public static readonly string[] SupportedCodecs = ["h265", "h264"];
     public static readonly string[] SupportedAudioCodecs = ["raw", "opus"];
+
+    public int QualitySchemaVersion { get; set; } = CurrentQualitySchemaVersion;
 
     public bool AudioEnabled { get; set; } = true;
     public string AudioCodec { get; set; } = "raw";
     public int AudioBufferMs { get; set; } = 15;
 
     public int MaxFps { get; set; } = 90;
-    public int MaxVideoSize { get; set; } = 1600;
-    public int VideoBitrateMbps { get; set; } = 12;
-    public string VideoCodec { get; set; } = "h264";
-    public bool LowLatencyEncoder { get; set; } = true;
+    public int MaxVideoSize { get; set; } = 0;
+    public int VideoBitrateMbps { get; set; } = 40;
+    public string VideoCodec { get; set; } = "h265";
+    public bool LowLatencyEncoder { get; set; }
+    public bool MipmapSharpRender { get; set; } = true;
 
     public bool AlwaysOnTop { get; set; }
     public bool AutoSnapAspectRatio { get; set; } = true;
@@ -65,7 +71,8 @@ internal sealed class EmulatorSettings
             LowLatencyEncoder,
             AdbServerPort,
             AdbUseLibUsb,
-            AdbServerHost);
+            AdbServerHost,
+            MipmapSharpRender: MipmapSharpRender);
     }
 
     public void Normalize()
@@ -90,11 +97,11 @@ internal sealed class EmulatorSettings
 
         if (!SupportedBitratesMbps.Contains(VideoBitrateMbps))
         {
-            VideoBitrateMbps = Math.Clamp(VideoBitrateMbps, 2, 64);
+            VideoBitrateMbps = Math.Clamp(VideoBitrateMbps, 4, 96);
         }
 
-        string codec = (VideoCodec ?? "h264").Trim().ToLowerInvariant();
-        VideoCodec = SupportedCodecs.Contains(codec) ? codec : "h264";
+        string codec = (VideoCodec ?? "h265").Trim().ToLowerInvariant();
+        VideoCodec = SupportedCodecs.Contains(codec) ? codec : "h265";
         KeyHintOpacityPercent = Math.Clamp(KeyHintOpacityPercent, 15, 85);
         AdbServerHost = string.IsNullOrWhiteSpace(AdbServerHost) ? "127.0.0.1" : AdbServerHost.Trim();
         AdbServerPort = AdbServerPort is >= 1 and <= 65535 ? AdbServerPort : 5037;
@@ -102,6 +109,7 @@ internal sealed class EmulatorSettings
 
     public EmulatorSettings Clone() => new()
     {
+        QualitySchemaVersion = QualitySchemaVersion,
         AudioEnabled = AudioEnabled,
         AudioCodec = AudioCodec,
         AudioBufferMs = AudioBufferMs,
@@ -110,6 +118,7 @@ internal sealed class EmulatorSettings
         VideoBitrateMbps = VideoBitrateMbps,
         VideoCodec = VideoCodec,
         LowLatencyEncoder = LowLatencyEncoder,
+        MipmapSharpRender = MipmapSharpRender,
         AlwaysOnTop = AlwaysOnTop,
         AutoSnapAspectRatio = AutoSnapAspectRatio,
         ShowKeyHintsInPlay = ShowKeyHintsInPlay,

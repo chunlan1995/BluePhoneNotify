@@ -579,7 +579,7 @@ internal sealed class MainForm : Form
         Move += (_, _) => _workbench.QueueFitLive();
         Resize += (_, _) => _workbench.QueueFitLive();
         ResizeBegin += (_, _) => _workbench.BeginWindowChange();
-        ResizeEnd += (_, _) => _workbench.FitLiveVideo();
+        ResizeEnd += (_, _) => _workbench.EndWindowChange();
         VisibleChanged += (_, _) =>
         {
             if (!Visible)

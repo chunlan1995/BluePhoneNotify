@@ -57,6 +57,9 @@ internal static class NativeMethods
     public const int HtBottomLeft = 16;
     public const int HtBottomRight = 17;
 
+    public const int SmCxMaxTrack = 59;
+    public const int SmCyMaxTrack = 60;
+
     public const int VkEscape = 27;
 
     public const uint RimTypeMouse = 0;
@@ -382,11 +385,17 @@ internal static class NativeMethods
     [DllImport("gdi32.dll")]
     public static extern bool DeleteObject(IntPtr hObject);
 
+    [DllImport("user32.dll")]
+    public static extern int GetSystemMetrics(int nIndex);
+
     [DllImport("dwmapi.dll")]
     public static extern int DwmSetWindowAttribute(IntPtr hWnd, int attribute, ref int value, int size);
 
     [DllImport("dwmapi.dll")]
     public static extern int DwmRegisterThumbnail(IntPtr destination, IntPtr source, out IntPtr thumbnail);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmQueryThumbnailSourceSize(IntPtr hThumbnail, out NativeSize pSize);
 
     [DllImport("dwmapi.dll")]
     public static extern int DwmUpdateThumbnailProperties(IntPtr thumbnail, ref DwmThumbnailProperties properties);
